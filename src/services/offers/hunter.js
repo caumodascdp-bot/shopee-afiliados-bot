@@ -8,6 +8,7 @@ const crypto = require('crypto');
 const logger = require('../../utils/logger');
 const { formatOfferMessage, scoreOffer } = require('../shopee/formatter');
 const { similarProductTitles } = require('../queue/dispatcher');
+const { alternatives, relevant } = require('./search_alternatives');
 
 const DEFAULT_HUNTER_CONFIG = {
   enabled: false,
@@ -110,32 +111,46 @@ class OfferHunter {
       const seenItems = new Set();
 
       let searchFailures = 0;
-      for (const kw of activeKeywords) {
-        let res;
+      let alternativeBudget = 6; // Limita chamadas adicionais por ciclo.
+      // Alterna a ordem entre ciclos para que todas as palavras tenham chance de tentar variantes.
+      const rotation = Math.floor(Date.parse(cycleStartedAt) / (Math.max(10, Number(cfg.intervalMinutes) || 60) * 60000)) % activeKeywords.length;
+      const orderedKeywords = activeKeywords.slice(rotation).concat(activeKeywords.slice(0, rotation));
+      for (const kw of orderedKeywords) {
         const page = Math.max(1, Number.parseInt(searchPages[kw.id], 10) || 1);
-        try {
-          res = await this.shopee.searchProducts({
-            keyword: kw.keyword,
-            page,
-            limit: 50,
-            sortType: cfg.sortType,
-            useCache: true,
-          });
-        } catch (err) {
-          if (String(err.code) !== '10000') throw err;
-          searchFailures++;
-          logger.warn(`[CACADOR] Busca indisponível para ${kw.keyword}: ${err.message}`);
-          continue;
+        let anySucceeded = false;
+        let accepted = 0;
+        const terms = [kw.keyword, ...alternatives(kw.keyword)];
+        for (let index = 0; index < terms.length; index++) {
+          if (index > 0 && (accepted > 0 || alternativeBudget <= 0)) break;
+          if (index > 0) alternativeBudget--;
+          let res;
+          try {
+            res = await this.shopee.searchProducts({
+              keyword: terms[index], page: index === 0 ? page : 1,
+              limit: 50, sortType: cfg.sortType, useCache: true,
+            });
+            anySucceeded = true;
+            if (index === 0) {
+              searchPages[kw.id] = res.pageInfo?.hasNextPage ? page + 1 : 1;
+            }
+          } catch (err) {
+            if (String(err.code) !== '10000') throw err;
+            logger.warn(`[CACADOR] Busca indisponível para ${terms[index]}: ${err.message}`);
+            continue;
+          }
+          for (const p of res.offers || []) {
+            if (index > 0 && !relevant(p.title, kw.keyword)) continue;
+            const itemKey = `${p.shopId}:${p.itemId}`;
+            if (seenItems.has(itemKey)) continue;
+            if (blockedTerms.some(term => term && String(p.title || '').toLowerCase().includes(String(term).toLowerCase()))) continue;
+            if (!this._matchesFilters(p, cfg, kw)) continue;
+            seenItems.add(itemKey);
+            accepted++;
+            candidates.push({ product: p, keyword: kw.keyword, score: scoreOffer(p) });
+          }
         }
-        searchPages[kw.id] = res.pageInfo?.hasNextPage ? page + 1 : 1;
-        for (const p of res.offers || []) {
-          const itemKey = `${p.shopId}:${p.itemId}`;
-          if (seenItems.has(itemKey)) continue;
-          if (blockedTerms.some(term => String(p.title || '').toLowerCase().includes(String(term).toLowerCase()))) continue;
-          if (!this._matchesFilters(p, cfg, kw)) continue;
-          seenItems.add(itemKey);
-          candidates.push({ product: p, keyword: kw.keyword, score: scoreOffer(p) });
-        }
+        if (!anySucceeded) searchFailures++;
+
       }
 
       if (searchFailures === activeKeywords.length) {
