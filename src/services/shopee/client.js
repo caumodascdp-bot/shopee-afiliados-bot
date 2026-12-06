@@ -579,9 +579,10 @@ class ShopeeClient {
       }
     }`;
 
-    const variables = { itemId: Number(itemId) };
+    // Os IDs Int64 são enviados como strings para preservar precisão e atender à API.
+    const variables = { itemId: String(itemId) };
     if (shopId && /^\d{1,20}$/.test(String(shopId))) {
-      variables.shopId = Number(shopId);
+      variables.shopId = String(shopId);
     }
 
     const data = await this._graphqlRequest({

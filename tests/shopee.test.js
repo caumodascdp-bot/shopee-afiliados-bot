@@ -213,3 +213,15 @@ test('conversor não grava histórico quando Shopee rejeita a conversão', async
   await assert.rejects(new OfferConverter({shopeeClient:client,repository}).convertLink({url:'https://shopee.com.br/product/1/2',subIds:['valido']}),{code:'11001'});
   assert.equal(history.length,0);
 });
+
+test('consulta de produto envia IDs Int64 como texto, sem perda de precisão', async () => {
+  let variables;
+  const client = new ShopeeClient({defaultCredentials:{appId:'app',secretKey:'secret'},fetchImpl:async(_url,options)=>{
+    variables=JSON.parse(options.body).variables;
+    return {ok:true,status:200,json:async()=>({data:{productOfferV2:{nodes:[{itemId:'23599491396',shopId:'1509923765',productName:'Airfryer',imageUrl:'https://down-br.img.susercontent.com/file/teste'}]}}})};
+  }});
+  const result=await client.getProductOffer({itemId:'23599491396',shopId:'1509923765'});
+  assert.deepEqual(variables,{itemId:'23599491396',shopId:'1509923765'});
+  assert.equal(result.title,'Airfryer');
+  assert.ok(result.imageUrl);
+});
