@@ -19,7 +19,7 @@ const {
 const OFFICIAL_ENDPOINT = 'https://open-api.affiliate.shopee.com.br/graphql';
 const HOURLY_BUDGET = 8000;
 const MIN_GAP_MS = 500;
-const SUB_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const SUB_ID_PATTERN = /^[A-Za-z0-9]{1,64}$/;
 
 const SHOPEE_ERROR_CODES = {
   '10000': 'Erro interno no servidor da Shopee. Tente novamente em instantes.',
@@ -67,7 +67,7 @@ function validateSubIds(subIds = []) {
     if (!SUB_ID_PATTERN.test(sub)) {
       throw new ShopeeApiError(
         'INVALID_SUB_IDS',
-        'Cada Sub ID deve conter apenas letras, números, "_" ou "-" (até 64 caracteres).',
+        'O Sub ID deve conter apenas letras e números, sem espaços, hífen ou underline (até 64 caracteres). Informe outro Sub ID; ele não será alterado automaticamente.',
         400
       );
     }
@@ -197,7 +197,7 @@ class ShopeeClient {
       }
     }
 
-    const defaultSubId = (stored && stored.default_sub_id) || this.defaultCredentials.defaultSubId || 'whatsapp_grupos';
+    const defaultSubId = (stored && stored.default_sub_id) || this.defaultCredentials.defaultSubId || 'whatsappgrupos';
     return {
       appId: String(appId).trim(),
       secretKey: String(secretKey).trim(),
@@ -215,7 +215,7 @@ class ShopeeClient {
       throw new ShopeeApiError('INVALID_APP_ID', 'App ID inválido. Use apenas letras, números, "_" ou "-".', 400);
     }
 
-    const cleanSubId = String(defaultSubId || 'whatsapp_grupos').trim();
+    const cleanSubId = String(defaultSubId || 'whatsappgrupos').trim();
     validateSubIds(cleanSubId ? [cleanSubId] : []);
 
     let secretKeyEncrypted = '';
@@ -328,7 +328,10 @@ class ShopeeClient {
               await sleep(500 * attempt);
               continue;
             }
-            const friendly = SHOPEE_ERROR_CODES[code] || `Erro oficial GraphQL da Shopee${code ? ` (${code})` : ''}.`;
+            const invalidSubId = code === '11001' && /invalid\s+sub[\s_-]*id/i.test(String(firstErr.message || ''));
+            const friendly = invalidSubId
+              ? 'A Shopee recusou o Sub ID. Informe outro identificador usando apenas letras e números.'
+              : SHOPEE_ERROR_CODES[code] || `Erro oficial GraphQL da Shopee${code ? ` (${code})` : ''}.`;
             throw new ShopeeApiError(code || 'UPSTREAM_GRAPHQL', friendly, 400);
           }
 
@@ -599,7 +602,15 @@ class ShopeeClient {
     const cleanOrigin = validateAllowedHttpsUrl(normalizeInputShopeeUrl(originUrl), SHOPEE_RESOLVE_HOSTS);
     const creds = await this.getCredentials();
     const chosenSubIds = subIds && subIds.length > 0 ? subIds : creds.defaultSubId ? [creds.defaultSubId] : [];
-    const validatedSubIds = validateSubIds(chosenSubIds);
+    let validatedSubIds;
+    try {
+      validatedSubIds = validateSubIds(chosenSubIds);
+    } catch (err) {
+      if (err.code === 'INVALID_SUB_IDS' && (!subIds || subIds.length === 0) && creds.defaultSubId) {
+        throw new ShopeeApiError('INVALID_SUB_IDS', 'O Sub ID padrão configurado é inválido para a API. Informe um Sub ID com apenas letras e números ou atualize o padrão nas configurações.', 400);
+      }
+      throw err;
+    }
 
     const mutation = `mutation GenerateShortLink($input: ShortLinkInput!) {
       generateShortLink(input: $input) {

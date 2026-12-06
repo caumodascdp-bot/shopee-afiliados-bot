@@ -107,7 +107,7 @@
     const data = await api('/api/shopee/config');
     const c = data.config;
     $('shopeeAppId').value = c.appId || '';
-    $('shopeeDefaultSubId').value = c.defaultSubId || 'whatsapp_grupos';
+    $('shopeeDefaultSubId').value = c.defaultSubId || 'whatsappgrupos';
     $('shopeeSecretKey').value = '';
     $('shopeeSecretHint').textContent = c.hasSecretKey ? `(salva: ${c.secretKeyMasked})` : '(não configurada)';
 
@@ -190,7 +190,7 @@
     $('hunterMaxPrice').value = c.maxPrice ?? 0;
     $('hunterMinSales').value = c.minSales ?? 0;
     $('hunterMaxPerRun').value = c.maxPerRun ?? 3;
-    $('hunterSubId').value = c.subId || 'cacador_auto';
+    $('hunterSubId').value = c.subId || 'cacadorauto';
 
     const badge = $('hunterStatusBadge');
     badge.textContent = currentHunterEnabled ? 'ATIVO' : 'PAUSADO';

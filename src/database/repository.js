@@ -12,7 +12,7 @@ class Repository {
         id: 1,
         app_id: '',
         secret_key_encrypted: '',
-        default_sub_id: 'whatsapp_grupos',
+        default_sub_id: 'whatsappgrupos',
         sub_ids_json: [],
         last_tested_at: null,
         last_test_status: 'untested',
@@ -122,14 +122,14 @@ class Repository {
            sub_ids_json = EXCLUDED.sub_ids_json,
            updated_at = NOW()
          RETURNING *`,
-        [appId || '', secretKeyEncrypted || '', defaultSubId || 'whatsapp_grupos', JSON.stringify(subIds || [])]
+        [appId || '', secretKeyEncrypted || '', defaultSubId || 'whatsappgrupos', JSON.stringify(subIds || [])]
       );
       return res.rows[0];
     }
     const cur = this._memory.shopeeCredentials;
     cur.app_id = appId || '';
     if (secretKeyEncrypted) cur.secret_key_encrypted = secretKeyEncrypted;
-    cur.default_sub_id = defaultSubId || 'whatsapp_grupos';
+    cur.default_sub_id = defaultSubId || 'whatsappgrupos';
     cur.sub_ids_json = Array.isArray(subIds) ? [...subIds] : [];
     cur.updated_at = new Date().toISOString();
     return { ...cur };

@@ -41,7 +41,7 @@ function buildConfig(env = process.env) {
     shopeeApiUrl: (env.SHOPEE_API_URL || 'https://open-api.affiliate.shopee.com.br/graphql').trim(),
     shopeeAppId: (env.SHOPEE_APP_ID || '').trim(),
     shopeeSecretKey: (env.SHOPEE_SECRET_KEY || '').trim(),
-    defaultSubId: (env.DEFAULT_SUB_ID || 'whatsapp_grupos').trim(),
+    defaultSubId: (env.DEFAULT_SUB_ID || 'whatsappgrupos').trim(),
 
     // Segurança
     sessionEncryptionKey: (env.SESSION_ENCRYPTION_KEY || '').trim(),

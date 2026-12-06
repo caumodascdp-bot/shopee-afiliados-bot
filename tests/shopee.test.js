@@ -32,9 +32,11 @@ test('Shopee: gera assinatura SHA-256 exata conforme contrato oficial BR', () =>
 });
 
 test('Shopee: valida até 5 Sub IDs e rejeita caracteres inválidos', () => {
-  assert.deepEqual(validateSubIds(['grupo_vip', 'promo-01']), ['grupo_vip', 'promo-01']);
+  assert.deepEqual(validateSubIds(['grupovip', 'promo01']), ['grupovip', 'promo01']);
+  assert.throws(() => validateSubIds(['instagram_beca']), /apenas letras e números/);
+  assert.throws(() => validateSubIds(['ig-beca']), /apenas letras e números/);
   assert.throws(() => validateSubIds(['a', 'b', 'c', 'd', 'e', 'f']), /no máximo 5 Sub IDs/);
-  assert.throws(() => validateSubIds(['sub id invalido!']), /letras, números/);
+  assert.throws(() => validateSubIds(['sub id invalido!']), /letras e números/);
 });
 
 test('Shopee: parseProductIdsFromUrl e proteção SSRF bloqueiam domínios externos e IPs privados', () => {
@@ -112,7 +114,7 @@ test('Shopee: searchProducts e generateShortLink enviam assinatura válida, ocul
   const saved = await client.saveCredentials({
     appId: 'app_teste_01',
     secretKey: 'super_secret_shopee_key',
-    defaultSubId: 'canal_vip',
+    defaultSubId: 'canalvip',
   });
   assert.equal(saved.appId, 'app_teste_01');
   assert.equal(saved.hasSecretKey, true);
@@ -156,6 +158,58 @@ test('Shopee: tenta novamente erro temporário 10000 em consulta, sem repetir mu
   assert.equal(result.offers.length, 0);
   assert.equal(calls, 2);
   calls = 0;
-  await assert.rejects(client.generateShortLink({ originUrl: 'https://shopee.com.br/product/1/2' }), { code: '10000' });
+  await assert.rejects(client.generateShortLink({ originUrl: 'https://shopee.com.br/product/1/2', subIds: ['valido'] }), { code: '10000' });
   assert.equal(calls, 1);
+});
+
+
+test('Sub ID explícito inválido é recusado sem chamada nem substituição', async () => {
+  let calls = 0;
+  const client = new ShopeeClient({defaultCredentials:{appId:'app',secretKey:'secret',defaultSubId:'padrao'},fetchImpl:async()=>{calls++;throw Error('não deveria chamar');}});
+  await assert.rejects(client.generateShortLink({originUrl:'https://shopee.com.br/product/1509923765/23599491396',subIds:['instagram_beca']}),{code:'INVALID_SUB_IDS'});
+  assert.equal(calls,0);
+});
+
+test('Sub ID padrão inválido orienta correção sem alterar configuração', async () => {
+  let calls = 0;
+  const client = new ShopeeClient({defaultCredentials:{appId:'app',secretKey:'secret',defaultSubId:'whatsapp_grupos'},fetchImpl:async()=>{calls++;throw Error('não deveria chamar');}});
+  await assert.rejects(client.generateShortLink({originUrl:'https://shopee.com.br/product/1/2'}),{code:'INVALID_SUB_IDS',message:/Sub ID padrão configurado/});
+  assert.equal(calls,0);
+  assert.equal((await client.getCredentials()).defaultSubId,'whatsapp_grupos');
+});
+
+test('erro específico invalid sub id da Shopee recebe orientação segura', async () => {
+  const client = new ShopeeClient({defaultCredentials:{appId:'app',secretKey:'secret',defaultSubId:'valido'},fetchImpl:async()=>({ok:true,status:200,json:async()=>({errors:[{message:'Params Error : invalid sub id',extensions:{code:11001}}]})})});
+  await assert.rejects(client.generateShortLink({originUrl:'https://shopee.com.br/product/1/2',subIds:['instagram']}),{code:'11001',message:/Shopee recusou o Sub ID/});
+});
+
+test('conversor preserva Sub ID aceito e registra o link apenas depois da resposta', async () => {
+  const { OfferConverter } = require('../src/services/offers/converter');
+  const history = [];
+  const calls = [];
+  const repository = { async getShopeeCredentials(){return null;}, async recordConversion(item){history.push(item);} };
+  const client = new ShopeeClient({repository, defaultCredentials:{appId:'app',secretKey:'secret',defaultSubId:'valido'}, fetchImpl:async (_url,options)=>{
+    const request=JSON.parse(options.body); calls.push(request);
+    if(request.operationName==='GetProductOffer') return {ok:true,status:200,json:async()=>({data:{productOfferV2:{nodes:[]}}})};
+    return {ok:true,status:200,json:async()=>({data:{generateShortLink:{shortLink:'https://s.shopee.com.br/exemplo'}}})};
+  }});
+  const converter=new OfferConverter({shopeeClient:client,repository});
+  const result=await converter.convertLink({url:'https://shopee.com.br/product/1509923765/23599491396',subIds:['instagrambeca']});
+  assert.equal(result.shortLink,'https://s.shopee.com.br/exemplo');
+  assert.deepEqual(calls.at(-1).variables.input.subIds,['instagrambeca']);
+  assert.equal(history.length,1);
+  assert.deepEqual(history[0].subIds,['instagrambeca']);
+});
+
+test('conversor não grava histórico quando Shopee rejeita a conversão', async () => {
+  const { OfferConverter } = require('../src/services/offers/converter');
+  const history=[];
+  const repository={async getShopeeCredentials(){return null;},async recordConversion(item){history.push(item);}};
+  const client=new ShopeeClient({repository,defaultCredentials:{appId:'app',secretKey:'secret',defaultSubId:'valido'},fetchImpl:async (_url,options)=>{
+    const req=JSON.parse(options.body);
+    if(req.operationName==='GetProductOffer')return {ok:true,status:200,json:async()=>({data:{productOfferV2:{nodes:[]}}})};
+    return {ok:true,status:200,json:async()=>({errors:[{message:'Params Error : invalid sub id',extensions:{code:11001}}]})};
+  }});
+  await assert.rejects(new OfferConverter({shopeeClient:client,repository}).convertLink({url:'https://shopee.com.br/product/1/2',subIds:['valido']}),{code:'11001'});
+  assert.equal(history.length,0);
 });
