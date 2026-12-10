@@ -517,24 +517,27 @@ class Repository {
   }
 
   // ---------------- FILA DE MENSAGENS E PUBLICAÇÕES ----------------
-  async getOfferTitlesForDestination(offerId, destinationJid, jobId) {
+  async getOfferTitlesForDestination(offerId, destinationJid, jobId, { since = null } = {}) {
     if (this.usePg()) {
-      const current = await this.pg.query('SELECT title FROM offers WHERE id = $1', [offerId]);
+      const current = await this.pg.query('SELECT title, product_id FROM offers WHERE id = $1', [offerId]);
       const history = await this.pg.query(
-        `SELECT DISTINCT o.title FROM queue_jobs q JOIN offers o ON o.id = q.offer_id
+        `SELECT DISTINCT o.title, o.product_id FROM queue_jobs q JOIN offers o ON o.id = q.offer_id
          WHERE q.destination_jid = $1 AND q.id <> $2
-           AND q.status IN ('sent', 'delivered', 'awaiting_receipt', 'processing')`,
-        [destinationJid, jobId]
+           AND q.status IN ('sent', 'delivered', 'awaiting_receipt', 'processing')
+           AND ($3::timestamptz IS NULL OR q.status IN ('awaiting_receipt', 'processing') OR q.updated_at >= $3)`,
+        [destinationJid, jobId, since]
       );
-      return { title: current.rows[0]?.title || '', previous: history.rows.map(row => row.title) };
+      return { title: current.rows[0]?.title || '', previous: history.rows.map(row => row.title), sameProduct: Boolean(current.rows[0]?.product_id && history.rows.some(row => row.product_id === current.rows[0].product_id)) };
     }
-    const title = this._memory.offers.find(offer => offer.id === offerId)?.title || '';
-    const previous = this._memory.queueJobs
+    const currentOffer = this._memory.offers.find(offer => offer.id === offerId);
+    const title = currentOffer?.title || '';
+    const previousOffers = this._memory.queueJobs
       .filter(job => job.id !== jobId && job.destination_jid === destinationJid &&
-        ['sent', 'delivered', 'awaiting_receipt', 'processing'].includes(job.status))
-      .map(job => this._memory.offers.find(offer => offer.id === job.offer_id)?.title)
+        ['sent', 'delivered', 'awaiting_receipt', 'processing'].includes(job.status) &&
+        (!since || ['awaiting_receipt', 'processing'].includes(job.status) || Date.parse(job.updated_at) >= Date.parse(since)))
+      .map(job => this._memory.offers.find(offer => offer.id === job.offer_id))
       .filter(Boolean);
-    return { title, previous };
+    return { title, previous: previousOffers.map(offer => offer.title).filter(Boolean), sameProduct: Boolean(currentOffer?.product_id && previousOffers.some(offer => offer.product_id === currentOffer.product_id)) };
   }
 
   async enqueueJob({ idempotencyKey, offerId = null, destinationJid, payload, maxAttempts = 3 }) {

@@ -125,8 +125,10 @@ class MessageDispatcher {
       }
 
       if (claimed.offer_id && claimed.idempotency_key?.startsWith('hunter:')) {
-        const titles = await this.repository.getOfferTitlesForDestination(claimed.offer_id, dest, claimed.id);
-        if (titles.title && titles.previous.some(title => similarProductTitles(titles.title, title))) {
+        const isReuse = claimed.idempotency_key.startsWith('hunter:reuso:');
+        const since = isReuse ? new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString() : null;
+        const titles = await this.repository.getOfferTitlesForDestination(claimed.offer_id, dest, claimed.id, { since });
+        if ((isReuse && titles.sameProduct) || (titles.title && titles.previous.some(title => similarProductTitles(titles.title, title)))) {
           await this.repository.markJobFailed(claimed.id, {
             errorMessage: 'Produto semelhante já enviado ou aguardando confirmação neste grupo.',
             permanent: true,
