@@ -9,7 +9,9 @@ function groupDiagnostics(sock, log, repository) {
   const checked = new Set();
 
   function report(key, event, code) {
-    if (!key?.fromMe || !key.remoteJid?.endsWith('@g.us') || !key.id) return;
+    // Grupo ou privado: o recibo só casa com job awaiting_receipt de mesmo
+    // destino + ID reservado; qualquer outro recibo é ignorado no banco.
+    if (!key?.fromMe || !key.remoteJid || !key.id) return;
     const ref = reference(key.id);
     const signature = [key.remoteJid, ref, event, code].join('/');
     if (received.has(signature)) return;

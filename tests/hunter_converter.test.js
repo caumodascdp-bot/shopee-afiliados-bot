@@ -99,6 +99,14 @@ test('Conversor Rápido: converte via painel e responde no privado do WhatsApp q
       privateReplies.push({ jid, text });
       return { messageId: 'PRIV_2' };
     },
+    async prepareMessage(jid, image) {
+      return {
+        messageId: 'PRIV_1',
+        async send(caption) {
+          privateReplies.push({ jid, img: image, caption });
+        },
+      };
+    },
   };
 
   const shopeeMock = {
@@ -162,9 +170,14 @@ test('Conversor Rápido: converte via painel e responde no privado do WhatsApp q
     text: 'Converte pra mim https://s.shopee.com.br/abc',
   });
 
+  // Conversor privado não envia direto: entra na fila com trava global.
+  assert.equal(privateReplies.length, 0);
+  assert.equal((await repository.getQueueStats()).pending, 1);
+  await dispatcher.processPendingBatch({ skipDelay: true });
   assert.equal(privateReplies.length, 1);
   assert.equal(privateReplies[0].jid, '5511988887777@s.whatsapp.net');
   assert.match(privateReplies[0].caption, /https:\/\/shope\.ee\/kit55/);
+  assert.equal((await repository.getQueueStats()).awaiting_receipt, 1);
 
   const history = await repository.listConversions();
   assert.equal(history.length, 2);

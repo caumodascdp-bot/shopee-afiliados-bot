@@ -473,16 +473,21 @@ class WhatsAppEngine extends EventEmitter {
     } catch (_) {}
   }
 
-  async prepareGroupText(jid, imageSource = null) {
+  // Prepara uma submissão com ID reservado, para qualquer destino. A fila
+  // grava esse ID (awaiting_receipt) ANTES de chamar send(): se o resultado
+  // ficar incerto, o job nunca é reenviado. Falha aqui é pré-submissão.
+  async prepareMessage(jid, imageSource = null) {
     const sock = this.sock;
     if (!sock || this.status !== 'CONNECTED') throw new Error('WhatsApp desconectado.');
-    const metadata = await sock.groupMetadata(jid);
-    const normalize = value => value?.replace(/:\d+@/, '@');
-    const own = [sock.user?.id, sock.user?.lid].filter(Boolean).map(normalize);
-    const member = metadata.participants.find(p =>
-      [p.id, p.phoneNumber, p.lid].some(id => own.includes(normalize(id))));
-    if (metadata.announce && !['admin', 'superadmin'].includes(member?.admin)) {
-      throw new Error('Envio não permitido: grupo exclusivo para administradores.');
+    if (jid.endsWith('@g.us')) {
+      const metadata = await sock.groupMetadata(jid);
+      const normalize = value => value?.replace(/:\d+@/, '@');
+      const own = [sock.user?.id, sock.user?.lid].filter(Boolean).map(normalize);
+      const member = metadata.participants.find(p =>
+        [p.id, p.phoneNumber, p.lid].some(id => own.includes(normalize(id))));
+      if (metadata.announce && !['admin', 'superadmin'].includes(member?.admin)) {
+        throw new Error('Envio não permitido: grupo exclusivo para administradores.');
+      }
     }
     let image;
     if (Buffer.isBuffer(imageSource)) {
@@ -499,6 +504,13 @@ class WhatsAppEngine extends EventEmitter {
     } };
   }
 
+  // Compatibilidade: mesmo caminho com ID reservado.
+  async prepareGroupText(jid, imageSource = null) {
+    return this.prepareMessage(jid, imageSource);
+  }
+
+  // ATENÇÃO: envio direto, fora da fila e da trava global. Não usar para
+  // ofertas; todo envio de produto passa pelo MessageDispatcher.
   async sendText(jid, text) {
     if (!this.sock || this.status !== 'CONNECTED') {
       throw new Error('WhatsApp desconectado.');

@@ -15,6 +15,7 @@ async function scenario({ageDays=10, previousStatus='delivered', key='hunter:reu
   const storedPrevious=repo._memory.queueJobs.find(job=>job.id===previous.job.id);
   storedPrevious.status=previousStatus;
   storedPrevious.updated_at=new Date(Date.now()-ageDays*86400000).toISOString();
+  storedPrevious.submitted_at=storedPrevious.updated_at;
   const next=await repo.enqueueJob({offerId:current.id,destinationJid:group,payload:{text:blocked?'formex':'Oferta aprovada'},idempotencyKey:key});
   if(blocked)await repo.setSetting('blocked_product_terms',['formex']);
   await queue.processSingleJob(next.job,{skipDelay:true});
@@ -47,6 +48,7 @@ test('mesmo produto com título alterado é bloqueado dentro dos sete dias',asyn
   repo._memory.offers.find(o=>o.id===next.id).product_id=42;
   const old=await repo.enqueueJob({offerId:prior.id,destinationJid:group,payload:{text:'old'},idempotencyKey:'prior-item'});
   await repo.markJobSent(old.job.id,'prev');
+  repo._memory.queueJobs.find(j=>j.id===old.job.id).submitted_at=new Date(Date.now()-86400000).toISOString();
   const job=await repo.enqueueJob({offerId:next.id,destinationJid:group,payload:{text:'new'},idempotencyKey:'hunter:reuso:new-title'});
   await queue.processSingleJob(job.job,{skipDelay:true});
   assert.equal(calls,0);

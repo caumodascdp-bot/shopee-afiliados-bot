@@ -129,6 +129,7 @@ test('produtos iguais de vendedores diferentes não são enviados novamente', as
   const current = await s.repo.createOffer({ title: 'Cesto Organizador para Cozinha Mercado e Casa', sourceType: 'hunter', affiliateUrl: 'https://example.org/b', formattedMessage: 'Oferta', dedupHash: 'b' });
   const old = await s.repo.enqueueJob({ offerId: prior.id, destinationJid: group, payload: {text: 'Oferta'}, idempotencyKey: 'old' });
   await s.repo.markJobSent(old.job.id, 'old-message');
+  s.repo._memory.queueJobs.find(j => j.id === old.job.id).submitted_at = new Date(Date.now() - 86400000).toISOString();
   s.repo._memory.queueJobs[0].offer_id = current.id;
   await s.process();
   assert.equal(s.repo._memory.queueJobs[0].status, 'dead_letter');
@@ -144,12 +145,19 @@ test('produto bloqueado não é enviado mesmo com outra oferta', async () => {
   assert.match(s.repo._memory.queueJobs[0].last_error, /bloqueado/);
 });
 
-test('fila mantém cinco minutos após envio anterior para o mesmo grupo', async () => {
+test('trava global mantém quinze minutos após envio anterior, qualquer destino', async () => {
   const repository = new Repository();
-  const old = await repository.enqueueJob({destinationJid:group,payload:{text:'primeiro'},idempotencyKey:'old-interval'});
-  await repository.markJobSent(old.job.id, 'id');
-  const next = await repository.enqueueJob({destinationJid:group,payload:{text:'segundo'},idempotencyKey:'next-interval'});
-  assert.equal(await repository.deferJobUntilDestinationInterval(next.job.id, group, 300000), true);
-  assert.ok(Date.parse(repository._memory.queueJobs[1].next_attempt_at) > Date.now() + 290000);
-  assert.equal(await repository.deferJobUntilDestinationInterval(next.job.id, 'other@g.us', 300000), false);
+  const t0 = Date.parse('2026-12-14T12:00:00.000Z');
+  const old = await repository.enqueueJob({destinationJid:group,payload:{text:'primeiro'},idempotencyKey:'old-interval',nowMs:t0});
+  await repository.markJobSent(old.job.id, 'id', t0);
+  const next = await repository.enqueueJob({destinationJid:'outro@g.us',payload:{text:'segundo'},idempotencyKey:'next-interval',nowMs:t0});
+
+  const blocked = await repository.claimJobForSend(next.job.id, {intervalMs: 15 * 60 * 1000, nowMs: t0 + 14 * 60 * 1000});
+  assert.equal(blocked.claimed, null);
+  assert.equal(blocked.reason, 'global_interval');
+  assert.equal(blocked.nextAttemptAt, new Date(t0 + 15 * 60 * 1000).toISOString());
+
+  const allowed = await repository.claimJobForSend(next.job.id, {intervalMs: 15 * 60 * 1000, nowMs: t0 + 15 * 60 * 1000});
+  assert.equal(allowed.claimed.id, next.job.id);
+  assert.equal(allowed.claimed.status, 'processing');
 });

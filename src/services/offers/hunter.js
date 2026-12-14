@@ -225,14 +225,18 @@ class OfferHunter {
         // Só enfileira disparos automáticos se o piloto estiver ativado explicitamente
         if (cfg.enabled && destinations.length > 0 && this.dispatcher) {
           for (const destJid of destinations) {
-            await this.dispatcher.enqueue({
+            // Chave estável produto+destino: o mesmo produto nunca entra
+            // duas vezes para o mesmo grupo, mesmo com oferta nova.
+            const result = await this.dispatcher.enqueue({
               offerId: offer.id,
               destinationJid: destJid,
               text: formattedMessage,
               imageUrl: p.imageUrl || '',
-              idempotencyKey: `hunter:${offer.id}:${destJid}`,
+              shopId: p.shopId || null,
+              itemId: p.itemId || null,
+              origin: 'hunter',
             });
-            enqueued++;
+            if (result.inserted) enqueued++;
           }
         }
       }

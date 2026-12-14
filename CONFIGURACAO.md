@@ -16,9 +16,7 @@
 ## 2. Parâmetros Opcionais de Controle Conservador
 
 - `REDIS_PREFIX`: prefixo das chaves no Upstash (padrão: `shopee_afiliados:`).
-- `MIN_DELAY_SECONDS`: pausa mínima entre envios no mesmo grupo (padrão: `15`).
-- `MAX_DELAY_SECONDS`: pausa máxima entre envios no mesmo grupo (padrão: `45`).
-- `MAX_SENDS_PER_MINUTE`: teto global de mensagens por minuto (padrão: `3`).
+- `GLOBAL_SEND_INTERVAL_MINUTES`: trava global de envio — **1 envio total a cada 15 minutos**, qualquer origem (caçador, espelho, importação, conversor privado, manual) e qualquer destino. Padrão e piso: `15`; a variável só pode aumentar o intervalo. Importação em lote só agenda, com horários espaçados por esse intervalo, e repetir o lote não duplica (chave estável produto+destino). Job sem recibo fica aguardando confirmação e nunca é reenviado automaticamente, nem após reinício.
 - `HUNTER_DEFAULT_INTERVAL_MINUTES`: intervalo padrão do caçador (padrão: `60`).
 - `LOG_LEVEL`: `DEBUG`, `INFO`, `WARN` ou `ERROR` (padrão: `INFO`).
 

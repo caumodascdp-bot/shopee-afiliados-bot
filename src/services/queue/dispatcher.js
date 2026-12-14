@@ -1,15 +1,22 @@
 // ==============================================================================
-// Fila de Mensagens Persistente e Sequencial por Destino
-// Lógica base aproveitada de gabrieldamasse-01/bot-de-automacao e evoluída com:
-//   - Persistência durável no PostgreSQL (queue_jobs + publications_history)
-//   - Locks distribuídos e rate limit conservador no Upstash Redis
-//   - Recuperação automática de jobs após reinicialização
-//   - Diferenciação de erros temporários vs permanentes
+// Fila de Mensagens com Trava Global de Envio
+// Regra do Senhor: 1 envio total a cada 15 minutos, qualquer origem
+// (caçador, espelho, importação, conversor privado, manual) e qualquer
+// destino. Não existe exceção por prefixo de chave nem por grupo.
+//   - A trava é conferida no banco ao reivindicar e de novo ao reservar o ID
+//     da mensagem (submitted_at), então vale entre instâncias e sem Redis.
+//   - Toda submissão reserva o ID antes de enviar e fica 'awaiting_receipt';
+//     sem recibo o job é incerto e NUNCA é reenviado, nem após reinício.
+//   - Importação em lote só agenda: next_attempt_at espaçado de 15 em 15 min.
+//   - Idempotência estável por produto+destino (shop/item), sem relógio.
 // ==============================================================================
 
 const crypto = require('crypto');
 const logger = require('../../utils/logger');
-const { sleep, randomDelay, formatMs } = require('../../utils/delay');
+const { sleep, randomDelay } = require('../../utils/delay');
+const { validateShopeeImageUrl } = require('../../utils/url_validator');
+
+const GLOBAL_SEND_INTERVAL_MS = 15 * 60 * 1000;
 
 function similarProductTitles(first, second) {
   const tokens = title => new Set(String(title || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
@@ -33,46 +40,68 @@ function isPermanentSendError(err) {
   );
 }
 
+// Chave estável produto+destino: repetir a mesma importação/conversão não
+// duplica, mesmo com ID de oferta novo. Sem Date.now() em nenhuma chave.
+function stableIdempotencyKey({ idempotencyKey = null, shopId = null, itemId = null, offerId = null, destinationJid, text = '' } = {}) {
+  let key;
+  if (idempotencyKey) {
+    key = String(idempotencyKey);
+  } else if (shopId && itemId) {
+    key = `produto:${shopId}:${itemId}:${destinationJid}`;
+  } else if (offerId) {
+    key = `oferta:${offerId}:${destinationJid}`;
+  } else {
+    const hash = crypto.createHash('sha256')
+      .update(`${destinationJid}|${text}`)
+      .digest('hex')
+      .slice(0, 48);
+    key = `manual:${hash}:${destinationJid}`;
+  }
+  // idempotency_key é VARCHAR(128): chave longa vira hash estável.
+  if (key.length > 120) {
+    const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 48);
+    key = `produto:sha256:${hash}`;
+  }
+  return key;
+}
+
 class MessageDispatcher {
   constructor({
     repository,
     redis,
     whatsapp,
     config = {},
+    now = null,
   } = {}) {
     this.repository = repository;
     this.redis = redis;
     this.whatsapp = whatsapp;
-    this.delayMinMs = Number(config.queueDelayMinMs) || 15000;
-    this.delayMaxMs = Number(config.queueDelayMaxMs) || 45000;
+    // Padrão 15 min. Valor menor só se passado explicitamente (testes
+    // isolados); a configuração de produção tem piso de 15 min.
+    this.globalSendIntervalMs = config.globalSendIntervalMs === undefined
+      ? GLOBAL_SEND_INTERVAL_MS
+      : Math.max(0, Number(config.globalSendIntervalMs) || 0);
     this.typingMinMs = Number(config.typingDelayMinMs) || 2000;
     this.typingMaxMs = Number(config.typingDelayMaxMs) || 5000;
     this.checkIntervalMs = Number(config.queueCheckIntervalMs) || 5000;
-    this.maxSendsPerMinute = Number(config.maxSendsPerMinute) || 3;
     this.maxAttempts = Number(config.maxAttempts) || 3;
+    this._now = typeof now === 'function' ? now : () => Date.now();
 
     this._running = false;
     this._loopPromise = null;
-    this._activeDestinations = new Set();
+    this._globalBusy = false;
   }
 
   async init() {
-    const recovered = await this.repository.recoverStaleProcessingJobs();
+    const recovered = await this.repository.recoverStaleProcessingJobs(this._now());
     if (recovered > 0) {
-      logger.warn(`[FILA] ${recovered} tarefa(s) recuperada(s) após reinicialização.`);
+      logger.warn(`[FILA] ${recovered} tarefa(s) nunca submetida(s) recuperada(s) após reinicialização.`);
     }
     return recovered;
   }
 
-  async enqueue({ offerId = null, destinationJid, text, imageUrl = '', imageBase64 = '', idempotencyKey = null }) {
-    const key =
-      idempotencyKey ||
-      crypto
-        .createHash('sha256')
-        .update(`${destinationJid}|${offerId || ''}|${text}|${Date.now()}`)
-        .digest('hex')
-        .slice(0, 48);
-
+  async enqueue({ offerId = null, destinationJid, text, imageUrl = '', imageBase64 = '', idempotencyKey = null, shopId = null, itemId = null, origin = '', scheduledAt = null }) {
+    const key = stableIdempotencyKey({ idempotencyKey, shopId, itemId, offerId, destinationJid, text });
     return this.repository.enqueueJob({
       idempotencyKey: key,
       offerId,
@@ -81,69 +110,109 @@ class MessageDispatcher {
         text,
         imageUrl: imageUrl || '',
         imageBase64: imageBase64 || '',
+        origin: origin || '',
       },
       maxAttempts: this.maxAttempts,
+      nextAttemptAt: scheduledAt,
+      nowMs: this._now(),
     });
   }
 
-  async _canSendNow() {
-    if (!this.redis) return true;
-    const count = await this.redis.incrWithExpire('ratelimit:wa_sends_minute', 60);
-    return count <= this.maxSendsPerMinute;
+  // Importação em lote: agenda cada item novo espaçado pelo intervalo global
+  // a partir do primeiro horário livre. Não envia nada e repetir o mesmo
+  // lote insere 0 duplicados (chave estável produto+destino).
+  async importBatch(items = [], { startAt = null } = {}) {
+    const prepared = items.map((item) => {
+      if (!item?.destinationJid || !String(item.text || '').trim()) {
+        throw new Error('Item de importação sem destino ou texto.');
+      }
+      return {
+        idempotencyKey: stableIdempotencyKey({
+          idempotencyKey: item.idempotencyKey || null,
+          shopId: item.shopId || null,
+          itemId: item.itemId || null,
+          offerId: item.offerId || null,
+          destinationJid: item.destinationJid,
+          text: item.text,
+        }),
+        offerId: item.offerId || null,
+        destinationJid: item.destinationJid,
+        payload: {
+          text: item.text,
+          imageUrl: item.imageUrl || '',
+          imageBase64: item.imageBase64 || '',
+          origin: item.origin || 'import',
+        },
+        maxAttempts: this.maxAttempts,
+      };
+    });
+    const earliestAtMs = startAt ? Date.parse(startAt) : null;
+    const summary = await this.repository.enqueueJobsSpaced(prepared, {
+      intervalMs: this.globalSendIntervalMs,
+      nowMs: this._now(),
+      earliestAtMs: Number.isFinite(earliestAtMs) ? earliestAtMs : null,
+    });
+    logger.info(
+      `[FILA] Importação agendada: ${summary.insertedCount} novo(s), ${summary.duplicateCount} duplicado(s), ` +
+      `de ${summary.firstScheduledAt || '-'} até ${summary.lastScheduledAt || '-'} ` +
+      `(1 a cada ${Math.round(summary.intervalMs / 60000)} min).`
+    );
+    return summary;
   }
 
   async processSingleJob(job, { skipDelay = false } = {}) {
+    // Trava local: um único envio em andamento no processo inteiro.
+    // skipDelay só pula a pausa de digitação; nunca pula a trava global.
+    if (this._globalBusy) {
+      return { skipped: true, reason: 'global_busy' };
+    }
+    this._globalBusy = true;
     const dest = job.destination_jid;
     const destLockKey = `lock:queue_dest:${dest}`;
     const lockToken = `${process.pid}-${Date.now()}-${job.id}`;
-
-    if (this._activeDestinations.has(dest)) {
-      return { skipped: true, reason: 'local_busy' };
-    }
-
-    if (this.redis) {
-      const acquired = await this.redis.setIfAbsent(destLockKey, lockToken, 90);
-      if (!acquired) {
-        return { skipped: true, reason: 'redis_dest_locked' };
-      }
-    }
-
-    this._activeDestinations.add(dest);
+    let claimed = null;
+    let reserved = false;
     try {
-      if (!(await this._canSendNow())) {
-        return { skipped: true, reason: 'rate_limit_minute' };
+      if (this.redis) {
+        const acquired = await this.redis.setIfAbsent(destLockKey, lockToken, 90);
+        if (!acquired) {
+          return { skipped: true, reason: 'redis_dest_locked' };
+        }
       }
 
-      if (!skipDelay && job.idempotency_key?.startsWith('hunter:') &&
-          await this.repository.deferJobUntilDestinationInterval(job.id, dest, 5 * 60 * 1000)) {
-        return { skipped: true, reason: 'destination_interval' };
+      // Trava global no banco: qualquer origem, qualquer destino.
+      const claim = await this.repository.claimJobForSend(job.id, {
+        intervalMs: this.globalSendIntervalMs,
+        nowMs: this._now(),
+      });
+      if (!claim.claimed) {
+        return { skipped: true, reason: claim.reason || 'global_interval', nextAttemptAt: claim.nextAttemptAt || null };
       }
+      claimed = claim.claimed;
+      const payload = claimed.payload_json || {};
+      const origin = payload.origin || '';
 
-      const claimed = await this.repository.markJobProcessing(job.id);
-      if (!claimed) {
-        return { skipped: true, reason: 'already_claimed' };
-      }
-
-      if (claimed.offer_id && claimed.idempotency_key?.startsWith('hunter:')) {
-        const isReuse = claimed.idempotency_key.startsWith('hunter:reuso:');
-        const since = isReuse ? new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString() : null;
+      if (claimed.offer_id && (origin === 'hunter' || origin === 'import' || claimed.idempotency_key?.startsWith('hunter:'))) {
+        const isReuse = claimed.idempotency_key?.startsWith('hunter:reuso:');
+        const since = isReuse ? new Date(this._now() - 7 * 24 * 60 * 60 * 1000).toISOString() : null;
         const titles = await this.repository.getOfferTitlesForDestination(claimed.offer_id, dest, claimed.id, { since });
         if ((isReuse && titles.sameProduct) || (titles.title && titles.previous.some(title => similarProductTitles(titles.title, title)))) {
           await this.repository.markJobFailed(claimed.id, {
             errorMessage: 'Produto semelhante já enviado ou aguardando confirmação neste grupo.',
             permanent: true,
+            nowMs: this._now(),
           });
           return { skipped: true, reason: 'similar_product' };
         }
       }
 
-      const payload = claimed.payload_json || {};
       const text = String(payload.text || '').trim();
       const blockedTerms = await this.repository.getSetting('blocked_product_terms', []);
       if (blockedTerms.some(term => term && text.toLowerCase().includes(String(term).toLowerCase()))) {
         await this.repository.markJobFailed(claimed.id, {
           errorMessage: 'Produto bloqueado pela proprietária.',
           permanent: true,
+          nowMs: this._now(),
         });
         return { skipped: true, reason: 'blocked_product' };
       }
@@ -152,6 +221,7 @@ class MessageDispatcher {
         await this.repository.markJobFailed(claimed.id, {
           errorMessage: 'Texto da oferta vazio.',
           permanent: true,
+          nowMs: this._now(),
         });
         return { sent: false, permanent: true };
       }
@@ -161,61 +231,69 @@ class MessageDispatcher {
         await this.whatsapp.sendTyping(dest, Math.min(typingMs, 3000));
       }
 
-      // As ofertas do caçador aguardam recibo de entrega do grupo.
-      const verified = claimed.idempotency_key?.startsWith('hunter:') && dest.endsWith('@g.us');
-      if (verified) {
-        const image = payload.imageBase64 ? Buffer.from(payload.imageBase64, 'base64') : payload.imageUrl;
-        const submission = await this.whatsapp.prepareGroupText(dest, image);
-        if (!await this.repository.reserveWhatsAppMessage(claimed.id, submission.messageId)) {
-          return { skipped: true, reason: 'already_reserved' };
-        }
-        try {
-          await submission.send(text);
-        } catch (err) {
-          logger.warn(`[FILA] Resultado incerto no envio #${claimed.id}: ${err.message}`);
-        }
-        // O recibo pode chegar antes do retorno, depois de um timeout ou após reinício.
-        // Nunca repetir a publicação apenas porque ainda falta confirmação.
-        if (!skipDelay) await randomDelay(this.delayMinMs, this.delayMaxMs);
-        return { submitted: true, messageId: submission.messageId };
+      // Imagem inválida é descartada antes da submissão (vai só texto);
+      // nunca há segundo envio de reserva depois de submeter.
+      const image = payload.imageBase64
+        ? Buffer.from(payload.imageBase64, 'base64')
+        : validateShopeeImageUrl(payload.imageUrl || '');
+
+      const prepare = typeof this.whatsapp?.prepareMessage === 'function'
+        ? this.whatsapp.prepareMessage.bind(this.whatsapp)
+        : (dest.endsWith('@g.us') && typeof this.whatsapp?.prepareGroupText === 'function'
+          ? this.whatsapp.prepareGroupText.bind(this.whatsapp)
+          : null);
+      if (!prepare) {
+        await this.repository.markJobFailed(claimed.id, {
+          errorMessage: 'WhatsApp sem reserva de mensagem; envio bloqueado para não duplicar.',
+          permanent: true,
+          nowMs: this._now(),
+        });
+        return { sent: false, permanent: true };
       }
 
-      let sendResult;
-      if (payload.imageBase64) {
-        const buf = Buffer.from(payload.imageBase64, 'base64');
-        sendResult = await this.whatsapp.sendImage(dest, buf, text);
-      } else if (payload.imageUrl) {
-        try {
-          sendResult = await this.whatsapp.sendImage(dest, payload.imageUrl, text);
-        } catch (imgErr) {
-          logger.warn(`[FILA] Imagem falhou (${imgErr.message}); enviando somente texto para ${dest}.`);
-          sendResult = await this.whatsapp.sendText(dest, text);
-        }
-      } else {
-        sendResult = await this.whatsapp.sendText(dest, text);
+      // Falha ao preparar é pré-submissão: nada saiu, pode tentar de novo.
+      const submission = await prepare(dest, image);
+      reserved = await this.repository.reserveWhatsAppMessage(claimed.id, submission.messageId, {
+        intervalMs: this.globalSendIntervalMs,
+        nowMs: this._now(),
+      });
+      if (!reserved) {
+        // Trava global fechou entre reivindicar e reservar (outra instância
+        // enviou): o repositório já reagendou o job sem consumir tentativa.
+        return { skipped: true, reason: 'global_interval' };
       }
-
-      await this.repository.markJobSent(claimed.id, sendResult?.messageId || '');
-      logger.info(`[FILA] Oferta enviada para ${dest} (job #${claimed.id}).`);
-
-      if (!skipDelay && this.delayMinMs > 0) {
-        const waitMs = await randomDelay(this.delayMinMs, this.delayMaxMs);
-        logger.debug(`[FILA] Aguardando intervalo conservador de ${formatMs(waitMs)}...`);
+      try {
+        await submission.send(text);
+      } catch (err) {
+        // Resultado incerto: pode ter saído. Fica aguardando recibo e
+        // nunca é reenviado automaticamente.
+        logger.warn(`[FILA] Resultado incerto no envio #${claimed.id}: ${err.message}`);
       }
-      return { sent: true, messageId: sendResult?.messageId || '' };
+      logger.info(`[FILA] Envio submetido para ${dest} (job #${claimed.id}, origem ${origin || 'manual'}); próximo só após o intervalo global.`);
+      return { submitted: true, messageId: submission.messageId };
     } catch (err) {
+      if (reserved) {
+        logger.warn(`[FILA] Erro após reserva no job #${job.id}; mantido aguardando recibo, sem reenvio: ${err.message}`);
+        return { submitted: true, uncertain: true };
+      }
+      if (!claimed) {
+        // Falha antes de reivindicar (ex.: banco/Redis): não mexe no job.
+        logger.error(`[FILA] Erro antes de reivindicar o job #${job.id}: ${err.message}`);
+        return { sent: false, error: err.message, permanent: false };
+      }
       const permanent = isPermanentSendError(err);
-      const attempt = (job.attempts || 0) + 1;
+      const attempt = claimed.attempts || (job.attempts || 0) + 1;
       const backoffMs = Math.pow(attempt, 2) * 10000;
       await this.repository.markJobFailed(job.id, {
         errorMessage: err.message,
         permanent,
         retryDelayMs: backoffMs,
+        nowMs: this._now(),
       });
-      logger.error(`[FILA] Falha no job #${job.id} (${permanent ? 'permanente' : 'temporário'}): ${err.message}`);
+      logger.error(`[FILA] Falha pré-submissão no job #${job.id} (${permanent ? 'permanente' : 'temporário'}): ${err.message}`);
       return { sent: false, error: err.message, permanent };
     } finally {
-      this._activeDestinations.delete(dest);
+      this._globalBusy = false;
       if (this.redis) {
         await this.redis.deleteIfEquals(destLockKey, lockToken).catch(() => {});
       }
@@ -226,32 +304,18 @@ class MessageDispatcher {
     if (!this.whatsapp || this.whatsapp.status !== 'CONNECTED') {
       return { processed: 0, reason: 'whatsapp_disconnected' };
     }
-
-    const ready = await this.repository.listReadyJobsByDestination(30);
+    // Um único job por rodada no serviço inteiro (não um por destino).
+    const ready = await this.repository.listReadyJobsByDestination(1, this._now());
     if (!ready.length) return { processed: 0 };
-
-    // Pega apenas 1 job por destino nesta rodada para garantir processamento sequencial por destino
-    const pickedPerDest = new Map();
-    for (const job of ready) {
-      if (!pickedPerDest.has(job.destination_jid)) {
-        pickedPerDest.set(job.destination_jid, job);
-      }
-    }
-
-    let processed = 0;
-    for (const job of pickedPerDest.values()) {
-      if (!this._running && !skipDelay) break;
-      const res = await this.processSingleJob(job, { skipDelay });
-      if (!res.skipped) processed += 1;
-    }
-    return { processed };
+    const res = await this.processSingleJob(ready[0], { skipDelay });
+    return { processed: res.skipped ? 0 : 1, ...res };
   }
 
   start() {
     if (this._running) return;
     this._running = true;
     this._loopPromise = this._runLoop();
-    logger.info('[FILA] Processador sequencial iniciado.');
+    logger.info('[FILA] Processador com trava global iniciado (1 envio por intervalo).');
   }
 
   async _runLoop() {
@@ -276,4 +340,4 @@ class MessageDispatcher {
   }
 }
 
-module.exports = { MessageDispatcher, isPermanentSendError, similarProductTitles };
+module.exports = { MessageDispatcher, isPermanentSendError, similarProductTitles, stableIdempotencyKey, GLOBAL_SEND_INTERVAL_MS };

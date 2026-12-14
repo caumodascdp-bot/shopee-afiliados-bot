@@ -22,8 +22,12 @@ function parsePositiveInt(raw, fallback) {
 }
 
 function buildConfig(env = process.env) {
-  const minDelaySeconds = parsePositiveInt(env.MIN_DELAY_SECONDS, 15);
-  const maxDelaySeconds = Math.max(minDelaySeconds, parsePositiveInt(env.MAX_DELAY_SECONDS, 45));
+  // Trava global: 1 envio total a cada 15 minutos, qualquer origem/destino.
+  // O piso de 15 minutos é proposital: variável de ambiente só pode aumentar.
+  const globalSendIntervalMinutes = Math.max(
+    15,
+    parsePositiveInt(env.GLOBAL_SEND_INTERVAL_MINUTES, 15)
+  );
 
   return {
     rootDir: ROOT_DIR,
@@ -51,13 +55,11 @@ function buildConfig(env = process.env) {
     sessionId: (env.WHATSAPP_SESSION_ID || 'shopee_principal').trim(),
     machineId: (env.RENDER_INSTANCE_ID || env.MACHINE_ID || 'shopee-node-1').trim(),
 
-    // Fila e Limites Conservadores (em ms)
-    queueDelayMinMs: minDelaySeconds * 1000,
-    queueDelayMaxMs: maxDelaySeconds * 1000,
+    // Fila e trava global de envio (1 envio total por intervalo)
+    globalSendIntervalMs: globalSendIntervalMinutes * 60 * 1000,
     typingDelayMinMs: parsePositiveInt(env.TYPING_DELAY_MIN, 2000),
     typingDelayMaxMs: parsePositiveInt(env.TYPING_DELAY_MAX, 5000),
     queueCheckIntervalMs: parsePositiveInt(env.QUEUE_CHECK_INTERVAL, 5000),
-    maxSendsPerMinute: parsePositiveInt(env.MAX_SENDS_PER_MINUTE, 3),
     maxAttempts: parsePositiveInt(env.QUEUE_MAX_ATTEMPTS, 3),
 
     // Caçador Automático

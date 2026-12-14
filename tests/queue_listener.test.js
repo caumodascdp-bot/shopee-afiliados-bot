@@ -16,17 +16,20 @@ test('Fila: processa sequencialmente por destino, garante idempotência, recuper
   const whatsappMock = {
     status: 'CONNECTED',
     async sendTyping() {},
-    async sendText(jid, text) {
+    // Reserva de ID antes de submeter, como o motor real. A falha simulada
+    // é pré-submissão (nada saiu), então a nova tentativa é permitida.
+    async prepareMessage(jid, image) {
       if (failNext) {
         failNext = false;
         throw new Error('Timeout temporário de rede');
       }
-      sent.push({ jid, text });
-      return { messageId: `MSG_${sent.length}` };
-    },
-    async sendImage(jid, _img, caption) {
-      sent.push({ jid, text: caption, image: true });
-      return { messageId: `IMG_${sent.length}` };
+      const messageId = `MSG_${sent.length + 1}`;
+      return {
+        messageId,
+        async send(text) {
+          sent.push({ jid, text, image: Boolean(image), messageId });
+        },
+      };
     },
   };
 
@@ -34,7 +37,7 @@ test('Fila: processa sequencialmente por destino, garante idempotência, recuper
     repository,
     redis,
     whatsapp: whatsappMock,
-    config: { queueDelayMinMs: 0, queueDelayMaxMs: 0, typingDelayMinMs: 0, typingDelayMaxMs: 0, maxSendsPerMinute: 10, maxAttempts: 3 },
+    config: { typingDelayMinMs: 0, typingDelayMaxMs: 0, maxAttempts: 3 },
   });
 
   // Idempotência: mesma chave só enfileira uma vez
@@ -57,12 +60,18 @@ test('Fila: processa sequencialmente por destino, garante idempotência, recuper
   let stats = await repository.getQueueStats();
   assert.equal(stats.failed, 1);
 
-  // Força next_attempt_at para agora e reprocessa
+  // Força next_attempt_at para agora e reprocessa: submete e aguarda recibo
   repository._memory.queueJobs[0].next_attempt_at = new Date(Date.now() - 1000).toISOString();
   await dispatcher.processPendingBatch({ skipDelay: true });
   stats = await repository.getQueueStats();
-  assert.equal(stats.sent, 1);
+  assert.equal(stats.awaiting_receipt, 1);
   assert.equal(sent.length, 1);
+  assert.equal(
+    await repository.recordWhatsAppReceipt('120363000000000002@g.us', sent[0].messageId),
+    true
+  );
+  stats = await repository.getQueueStats();
+  assert.equal(stats.delivered, 1);
 
   // Recuperação após reinicialização (job preso em processing volta a pending)
   const stuck = await dispatcher.enqueue({
@@ -92,6 +101,15 @@ test('Listener: bloqueia encaminhamento sem ativação explícita e encaminha co
     async sendImage(jid, img, caption) {
       sent.push({ jid, img, text: caption });
       return { messageId: `I_${sent.length}` };
+    },
+    async prepareMessage(jid, image) {
+      const messageId = `I_${sent.length + 1}`;
+      return {
+        messageId,
+        async send(text) {
+          sent.push({ jid, img: image, text, messageId });
+        },
+      };
     },
     async listGroups() {
       return [
@@ -140,7 +158,7 @@ test('Listener: bloqueia encaminhamento sem ativação explícita e encaminha co
     repository,
     redis,
     whatsapp: whatsappMock,
-    config: { queueDelayMinMs: 0, queueDelayMaxMs: 0, typingDelayMinMs: 0, typingDelayMaxMs: 0, maxSendsPerMinute: 10 },
+    config: { typingDelayMinMs: 0, typingDelayMaxMs: 0 },
   });
   const converter = new OfferConverter({ shopeeClient: shopeeMock, repository });
   const listener = new GroupListener({

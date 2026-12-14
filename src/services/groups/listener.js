@@ -66,13 +66,18 @@ class GroupListener {
         requesterRef: msg.remoteJid,
       });
 
-      if (converted.product?.imageUrl) {
-        try {
-          await this.whatsapp.sendImage(msg.remoteJid, converted.product.imageUrl, converted.formattedMessage);
-          return;
-        } catch (_) {}
-      }
-      await this.whatsapp.sendText(msg.remoteJid, converted.formattedMessage);
+      // Sem envio direto: o conversor privado também passa pela fila e pela
+      // trava global de 1 envio a cada 15 minutos, com chave estável
+      // produto+destino (repetir o mesmo produto não duplica).
+      const enqueued = await this.dispatcher.enqueue({
+        destinationJid: msg.remoteJid,
+        text: converted.formattedMessage,
+        imageUrl: converted.product?.imageUrl || '',
+        shopId: converted.shopId || null,
+        itemId: converted.itemId || null,
+        origin: 'converter',
+      });
+      logger.info(`[LISTENER] Conversão privada ${enqueued.inserted ? 'enfileirada' : 'duplicada, ignorada'} para ${msg.remoteJid}.`);
       return;
     }
 
@@ -204,15 +209,19 @@ class GroupListener {
         continue;
       }
       const allowImg = rules.includeImage !== false && mirrorCfg.includeImage;
-      await this.dispatcher.enqueue({
+      const enqueued = await this.dispatcher.enqueue({
         offerId: savedOffer.id,
         destinationJid: dest.jid,
         text: formattedMessage,
         imageUrl: allowImg ? imageUrl : '',
         imageBase64: allowImg ? imageBase64 : '',
-        idempotencyKey: `mirror:${savedOffer.id}:${dest.jid}`,
+        // Chave estável produto+destino; sem itemId, o hash do produto.
+        shopId: resolved.shopId || null,
+        itemId: resolved.itemId || null,
+        idempotencyKey: resolved.itemId ? null : `produto:hash:${dedupHash}:${dest.jid}`,
+        origin: 'mirror',
       });
-      enqueuedCount++;
+      if (enqueued.inserted) enqueuedCount++;
     }
 
     logger.info(`[LISTENER] Oferta de ${sourceGroup.name} enfileirada para ${enqueuedCount} grupo(s).`);

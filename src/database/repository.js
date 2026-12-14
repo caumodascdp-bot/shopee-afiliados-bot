@@ -2,6 +2,45 @@
 // Repositório Relacional Único (Neon PostgreSQL + Fallback em Memória para Testes)
 // ==============================================================================
 
+// Chave do advisory lock que serializa a trava global de envio no PostgreSQL.
+// Sem Redis, é o banco que garante 1 envio total por intervalo entre instâncias.
+const GLOBAL_SEND_LOCK_KEY = 727272001;
+
+function toIso(ms) {
+  return new Date(ms).toISOString();
+}
+
+function normalizeTimestampMs(value, fallbackMs) {
+  if (value === null || value === undefined || value === '') return fallbackMs;
+  const ms = value instanceof Date ? value.getTime() : Number.isFinite(Number(value)) && typeof value !== 'string'
+    ? Number(value)
+    : Date.parse(value);
+  return Number.isFinite(ms) ? ms : fallbackMs;
+}
+
+// Primeiro horário livre para um lote importado, sem furar a trava global:
+// respeita o último envio submetido, os jobs já prontos (que ocupam os
+// próximos intervalos) e o agendamento futuro mais distante já na fila.
+function computeFirstImportSlotMs({ nowMs, earliestAtMs = null, lastSubmittedMs = null, readyCount = 0, latestFutureMs = null, intervalMs }) {
+  const gateReadyMs = lastSubmittedMs ? lastSubmittedMs + intervalMs : nowMs;
+  let slotMs = Math.max(nowMs, gateReadyMs) + readyCount * intervalMs;
+  if (latestFutureMs) slotMs = Math.max(slotMs, latestFutureMs + intervalMs);
+  if (earliestAtMs) slotMs = Math.max(slotMs, earliestAtMs);
+  return slotMs;
+}
+
+function summarizeSpacedResults(results, intervalMs) {
+  const inserted = results.filter((r) => r.inserted);
+  return {
+    results,
+    insertedCount: inserted.length,
+    duplicateCount: results.length - inserted.length,
+    intervalMs,
+    firstScheduledAt: inserted.length ? inserted[0].scheduledAt : null,
+    lastScheduledAt: inserted.length ? inserted[inserted.length - 1].scheduledAt : null,
+  };
+}
+
 class Repository {
   constructor({ pgClient = null } = {}) {
     this.pg = pgClient;
@@ -540,21 +579,28 @@ class Repository {
     return { title, previous: previousOffers.map(offer => offer.title).filter(Boolean), sameProduct: Boolean(currentOffer?.product_id && previousOffers.some(offer => offer.product_id === currentOffer.product_id)) };
   }
 
-  async enqueueJob({ idempotencyKey, offerId = null, destinationJid, payload, maxAttempts = 3 }) {
+  async enqueueJob({ idempotencyKey, offerId = null, destinationJid, payload, maxAttempts = 3, nextAttemptAt = null, nowMs = Date.now() }) {
+    const scheduledMs = normalizeTimestampMs(nextAttemptAt, nowMs);
     if (this.usePg()) {
       const res = await this.pg.query(
-        `INSERT INTO queue_jobs (idempotency_key, offer_id, destination_jid, payload_json, status, max_attempts)
-         VALUES ($1, $2, $3, $4::jsonb, 'pending', $5)
+        `INSERT INTO queue_jobs (idempotency_key, offer_id, destination_jid, payload_json, status, max_attempts, next_attempt_at)
+         VALUES ($1, $2, $3, $4::jsonb, 'pending', $5, $6::timestamptz)
          ON CONFLICT (idempotency_key) DO NOTHING
          RETURNING *`,
-        [idempotencyKey, offerId, destinationJid, JSON.stringify(payload), maxAttempts]
+        [idempotencyKey, offerId, destinationJid, JSON.stringify(payload), maxAttempts, toIso(scheduledMs)]
       );
-      return { inserted: res.rowCount > 0, job: res.rows[0] || null };
+      if (res.rowCount > 0) return { inserted: true, job: res.rows[0] };
+      const existing = await this.pg.query(
+        'SELECT * FROM queue_jobs WHERE idempotency_key = $1 LIMIT 1',
+        [idempotencyKey]
+      );
+      return { inserted: false, job: existing.rows[0] || null };
     }
-    if (this._memory.queueJobs.some((j) => j.idempotency_key === idempotencyKey)) {
-      return { inserted: false, job: null };
+    const existing = this._memory.queueJobs.find((j) => j.idempotency_key === idempotencyKey);
+    if (existing) {
+      return { inserted: false, job: { ...existing } };
     }
-    const now = new Date().toISOString();
+    const now = toIso(nowMs);
     const job = {
       id: this._memory.seq.job++,
       idempotency_key: idempotencyKey,
@@ -564,8 +610,10 @@ class Repository {
       status: 'pending',
       attempts: 0,
       max_attempts: maxAttempts,
-      next_attempt_at: now,
+      next_attempt_at: toIso(scheduledMs),
       last_error: '',
+      whatsapp_message_id: null,
+      submitted_at: null,
       created_at: now,
       updated_at: now,
       sent_at: null,
@@ -574,63 +622,227 @@ class Repository {
     return { inserted: true, job: { ...job } };
   }
 
-  async recoverStaleProcessingJobs() {
+  // Importação em lote: só agenda, nunca dispara. Cada item novo entra com
+  // next_attempt_at espaçado de intervalMs a partir do primeiro horário
+  // livre da trava global. Duplicado (mesma chave) não consome horário.
+  async enqueueJobsSpaced(items = [], { intervalMs, nowMs = Date.now(), earliestAtMs = null } = {}) {
+    if (!Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new Error('Intervalo global de envio inválido para importação espaçada.');
+    }
     if (this.usePg()) {
+      return this.pg.withTransaction(async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [GLOBAL_SEND_LOCK_KEY]);
+        const state = await client.query(
+          `SELECT
+             (SELECT MAX(submitted_at) FROM queue_jobs) AS last_submitted_at,
+             (SELECT COUNT(*)::int FROM queue_jobs
+               WHERE status IN ('pending', 'failed') AND next_attempt_at <= $1::timestamptz) AS ready_count,
+             (SELECT MAX(next_attempt_at) FROM queue_jobs
+               WHERE status IN ('pending', 'failed') AND next_attempt_at > $1::timestamptz) AS latest_future_at`,
+          [toIso(nowMs)]
+        );
+        const row = state.rows[0] || {};
+        let slotMs = computeFirstImportSlotMs({
+          nowMs,
+          earliestAtMs,
+          lastSubmittedMs: row.last_submitted_at ? Date.parse(row.last_submitted_at) : null,
+          readyCount: Number(row.ready_count) || 0,
+          latestFutureMs: row.latest_future_at ? Date.parse(row.latest_future_at) : null,
+          intervalMs,
+        });
+        const results = [];
+        for (const item of items) {
+          const res = await client.query(
+            `INSERT INTO queue_jobs (idempotency_key, offer_id, destination_jid, payload_json, status, max_attempts, next_attempt_at)
+             VALUES ($1, $2, $3, $4::jsonb, 'pending', $5, $6::timestamptz)
+             ON CONFLICT (idempotency_key) DO NOTHING
+             RETURNING *`,
+            [item.idempotencyKey, item.offerId ?? null, item.destinationJid,
+             JSON.stringify(item.payload), item.maxAttempts ?? 3, toIso(slotMs)]
+          );
+          if (res.rowCount > 0) {
+            results.push({ inserted: true, job: res.rows[0], scheduledAt: toIso(slotMs) });
+            slotMs += intervalMs;
+          } else {
+            const existing = await client.query(
+              'SELECT * FROM queue_jobs WHERE idempotency_key = $1 LIMIT 1',
+              [item.idempotencyKey]
+            );
+            const job = existing.rows[0] || null;
+            results.push({ inserted: false, job, scheduledAt: job ? toIso(Date.parse(job.next_attempt_at)) : null });
+          }
+        }
+        return summarizeSpacedResults(results, intervalMs);
+      });
+    }
+    // Memória: seção síncrona (sem await) para a reserva ser atômica no processo.
+    const lastSubmittedMs = this._memory.queueJobs
+      .reduce((max, j) => (j.submitted_at ? Math.max(max, Date.parse(j.submitted_at)) : max), 0) || null;
+    const pending = this._memory.queueJobs.filter((j) => j.status === 'pending' || j.status === 'failed');
+    const readyCount = pending.filter((j) => Date.parse(j.next_attempt_at) <= nowMs).length;
+    const latestFutureMs = pending
+      .map((j) => Date.parse(j.next_attempt_at))
+      .filter((ms) => ms > nowMs)
+      .reduce((max, ms) => Math.max(max, ms), 0) || null;
+    let slotMs = computeFirstImportSlotMs({
+      nowMs, earliestAtMs, lastSubmittedMs, readyCount, latestFutureMs, intervalMs,
+    });
+    const results = [];
+    for (const item of items) {
+      const existing = this._memory.queueJobs.find((j) => j.idempotency_key === item.idempotencyKey);
+      if (existing) {
+        results.push({ inserted: false, job: { ...existing }, scheduledAt: existing.next_attempt_at });
+        continue;
+      }
+      const now = toIso(nowMs);
+      const job = {
+        id: this._memory.seq.job++,
+        idempotency_key: item.idempotencyKey,
+        offer_id: item.offerId ?? null,
+        destination_jid: item.destinationJid,
+        payload_json: structuredClone(item.payload),
+        status: 'pending',
+        attempts: 0,
+        max_attempts: item.maxAttempts ?? 3,
+        next_attempt_at: toIso(slotMs),
+        last_error: '',
+        whatsapp_message_id: null,
+        submitted_at: null,
+        created_at: now,
+        updated_at: now,
+        sent_at: null,
+      };
+      this._memory.queueJobs.push(job);
+      results.push({ inserted: true, job: { ...job }, scheduledAt: toIso(slotMs) });
+      slotMs += intervalMs;
+    }
+    return summarizeSpacedResults(results, intervalMs);
+  }
+
+  // Reinício sem duplicar: 'processing' com ID de mensagem reservado pode já
+  // ter saído, então vira 'awaiting_receipt' (incerto, sem reenvio). Só volta
+  // para 'pending' quem nunca reservou ID, ou seja, nunca foi submetido.
+  // Retorna quantos voltaram para a fila.
+  async recoverStaleProcessingJobs(nowMs = Date.now()) {
+    if (this.usePg()) {
+      await this.pg.query(
+        `UPDATE queue_jobs
+         SET status = 'awaiting_receipt',
+             submitted_at = COALESCE(submitted_at, updated_at),
+             updated_at = $1::timestamptz
+         WHERE status = 'processing' AND whatsapp_message_id IS NOT NULL`,
+        [toIso(nowMs)]
+      );
       const res = await this.pg.query(
-        `UPDATE queue_jobs SET status = 'pending', updated_at = NOW() WHERE status = 'processing' RETURNING id`
+        `UPDATE queue_jobs SET status = 'pending', updated_at = $1::timestamptz
+         WHERE status = 'processing' AND whatsapp_message_id IS NULL RETURNING id`,
+        [toIso(nowMs)]
       );
       return res.rowCount;
     }
     let count = 0;
     for (const j of this._memory.queueJobs) {
-      if (j.status === 'processing') {
+      if (j.status !== 'processing') continue;
+      if (j.whatsapp_message_id) {
+        j.status = 'awaiting_receipt';
+        j.submitted_at = j.submitted_at || j.updated_at;
+        j.updated_at = toIso(nowMs);
+      } else {
         j.status = 'pending';
-        j.updated_at = new Date().toISOString();
+        j.updated_at = toIso(nowMs);
         count++;
       }
     }
     return count;
   }
 
-  async listReadyJobsByDestination(limit = 50) {
+  async listReadyJobsByDestination(limit = 50, nowMs = Date.now()) {
     if (this.usePg()) {
       const res = await this.pg.query(
         `SELECT * FROM queue_jobs
-         WHERE status IN ('pending', 'failed') AND next_attempt_at <= NOW()
+         WHERE status IN ('pending', 'failed') AND next_attempt_at <= $2::timestamptz
          ORDER BY created_at ASC, id ASC
          LIMIT $1`,
-        [limit]
+        [limit, toIso(nowMs)]
       );
       return res.rows;
     }
-    const nowMs = Date.now();
     return this._memory.queueJobs
       .filter((j) => (j.status === 'pending' || j.status === 'failed') && Date.parse(j.next_attempt_at) <= nowMs)
+      .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id)
       .slice(0, limit)
       .map((j) => ({ ...j }));
   }
 
-  async deferJobUntilDestinationInterval(jobId, destinationJid, intervalMs) {
+  // Trava global de envio: reivindica o job somente se nenhum outro envio foi
+  // submetido dentro do intervalo (qualquer origem, qualquer destino) e
+  // nenhum outro job está em processamento. Se a trava estiver fechada,
+  // agenda o job para o próximo horário permitido e não consome tentativa.
+  async claimJobForSend(jobId, { intervalMs = 0, nowMs = Date.now() } = {}) {
     if (this.usePg()) {
-      const result = await this.pg.query(
-        `UPDATE queue_jobs q SET next_attempt_at = latest.next_allowed, updated_at = NOW()
-         FROM (SELECT MAX(updated_at) + ($3 * interval '1 millisecond') AS next_allowed
-               FROM queue_jobs WHERE destination_jid = $2 AND id <> $1
-               AND status IN ('sent', 'delivered', 'awaiting_receipt')) latest
-         WHERE q.id = $1 AND q.status IN ('pending', 'failed') AND latest.next_allowed > NOW()
-         RETURNING q.id`,
-        [jobId, destinationJid, intervalMs]
-      );
-      return result.rowCount > 0;
+      return this.pg.withTransaction(async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [GLOBAL_SEND_LOCK_KEY]);
+        const found = await client.query('SELECT * FROM queue_jobs WHERE id = $1 FOR UPDATE', [jobId]);
+        const job = found.rows[0];
+        if (!job || !['pending', 'failed'].includes(job.status)) {
+          return { claimed: null, reason: 'not_claimable' };
+        }
+        if (Date.parse(job.next_attempt_at) > nowMs) {
+          return { claimed: null, reason: 'not_ready', nextAttemptAt: toIso(Date.parse(job.next_attempt_at)) };
+        }
+        const gate = await client.query(
+          `SELECT
+             (SELECT MAX(submitted_at) FROM queue_jobs WHERE id <> $1) AS last_submitted_at,
+             (SELECT MAX(updated_at) FROM queue_jobs WHERE id <> $1 AND status = 'processing') AS processing_since`,
+          [jobId]
+        );
+        const row = gate.rows[0] || {};
+        const lastSubmittedMs = row.last_submitted_at ? Date.parse(row.last_submitted_at) : null;
+        const processingSinceMs = row.processing_since ? Date.parse(row.processing_since) : null;
+        const gateUntilMs = Math.max(
+          lastSubmittedMs ? lastSubmittedMs + intervalMs : 0,
+          processingSinceMs ? nowMs + 30000 : 0
+        );
+        if (gateUntilMs > nowMs) {
+          await client.query(
+            'UPDATE queue_jobs SET next_attempt_at = $2::timestamptz, updated_at = $3::timestamptz WHERE id = $1',
+            [jobId, toIso(gateUntilMs), toIso(nowMs)]
+          );
+          return { claimed: null, reason: 'global_interval', nextAttemptAt: toIso(gateUntilMs) };
+        }
+        const claimed = await client.query(
+          `UPDATE queue_jobs SET status = 'processing', attempts = attempts + 1, updated_at = $2::timestamptz
+           WHERE id = $1 RETURNING *`,
+          [jobId, toIso(nowMs)]
+        );
+        return { claimed: claimed.rows[0] || null };
+      });
     }
-    const job = this._memory.queueJobs.find(item => item.id === jobId);
-    const latest = this._memory.queueJobs
-      .filter(item => item.id !== jobId && item.destination_jid === destinationJid &&
-        ['sent', 'delivered', 'awaiting_receipt'].includes(item.status))
-      .reduce((time, item) => Math.max(time, Date.parse(item.updated_at)), 0);
-    if (!job || latest + intervalMs <= Date.now()) return false;
-    job.next_attempt_at = new Date(latest + intervalMs).toISOString();
-    return true;
+    // Memória: sem await entre conferir a trava e reivindicar (atômico no processo).
+    const job = this._memory.queueJobs.find((j) => j.id === jobId);
+    if (!job || !['pending', 'failed'].includes(job.status)) {
+      return { claimed: null, reason: 'not_claimable' };
+    }
+    if (Date.parse(job.next_attempt_at) > nowMs) {
+      return { claimed: null, reason: 'not_ready', nextAttemptAt: job.next_attempt_at };
+    }
+    const lastSubmittedMs = this._memory.queueJobs
+      .filter((j) => j.id !== jobId && j.submitted_at)
+      .reduce((max, j) => Math.max(max, Date.parse(j.submitted_at)), 0) || null;
+    const otherProcessing = this._memory.queueJobs.some((j) => j.id !== jobId && j.status === 'processing');
+    const gateUntilMs = Math.max(
+      lastSubmittedMs ? lastSubmittedMs + intervalMs : 0,
+      otherProcessing ? nowMs + 30000 : 0
+    );
+    if (gateUntilMs > nowMs) {
+      job.next_attempt_at = toIso(gateUntilMs);
+      job.updated_at = toIso(nowMs);
+      return { claimed: null, reason: 'global_interval', nextAttemptAt: job.next_attempt_at };
+    }
+    job.status = 'processing';
+    job.attempts += 1;
+    job.updated_at = toIso(nowMs);
+    return { claimed: { ...job } };
   }
 
   async markJobProcessing(jobId) {
@@ -651,51 +863,105 @@ class Repository {
     return { ...job };
   }
 
-  async reserveWhatsAppMessage(jobId, messageId) {
+  // Reserva o ID da mensagem e carimba submitted_at ANTES de submeter ao
+  // WhatsApp, conferindo a trava global de novo no ato da reserva (fecha a
+  // janela entre reivindicar e enviar). Se outro envio saiu dentro do
+  // intervalo, o job volta para 'pending' agendado, sem consumir tentativa.
+  // Depois da reserva, o job nunca é reenviado: sem recibo ele fica
+  // 'awaiting_receipt' (incerto), inclusive após reinício.
+  async reserveWhatsAppMessage(jobId, messageId, { intervalMs = 0, nowMs = Date.now() } = {}) {
     if (this.usePg()) {
-      const result = await this.pg.query(
-        `UPDATE queue_jobs SET status='awaiting_receipt', whatsapp_message_id=$2, updated_at=now()
-         WHERE id=$1 AND status='processing' RETURNING id`, [jobId, messageId]);
-      return result.rowCount === 1;
+      return this.pg.withTransaction(async (client) => {
+        await client.query('SELECT pg_advisory_xact_lock($1)', [GLOBAL_SEND_LOCK_KEY]);
+        const found = await client.query('SELECT * FROM queue_jobs WHERE id = $1 FOR UPDATE', [jobId]);
+        const job = found.rows[0];
+        if (!job || job.status !== 'processing') return false;
+        const gate = await client.query(
+          'SELECT MAX(submitted_at) AS last_submitted_at FROM queue_jobs WHERE id <> $1',
+          [jobId]
+        );
+        const lastSubmittedMs = gate.rows[0]?.last_submitted_at
+          ? Date.parse(gate.rows[0].last_submitted_at)
+          : null;
+        if (lastSubmittedMs && lastSubmittedMs + intervalMs > nowMs) {
+          await client.query(
+            `UPDATE queue_jobs
+             SET status = 'pending', attempts = GREATEST(attempts - 1, 0),
+                 next_attempt_at = $2::timestamptz, updated_at = $3::timestamptz
+             WHERE id = $1`,
+            [jobId, toIso(lastSubmittedMs + intervalMs), toIso(nowMs)]
+          );
+          return false;
+        }
+        await client.query(
+          `UPDATE queue_jobs
+           SET status = 'awaiting_receipt', whatsapp_message_id = $2,
+               submitted_at = $3::timestamptz, updated_at = $3::timestamptz
+           WHERE id = $1`,
+          [jobId, messageId, toIso(nowMs)]
+        );
+        return true;
+      });
     }
     const job = this._memory.queueJobs.find(j => j.id === jobId && j.status === 'processing');
     if (!job) return false;
-    Object.assign(job, { status: 'awaiting_receipt', whatsapp_message_id: messageId });
+    const lastSubmittedMs = this._memory.queueJobs
+      .filter((j) => j.id !== jobId && j.submitted_at)
+      .reduce((max, j) => Math.max(max, Date.parse(j.submitted_at)), 0) || null;
+    if (lastSubmittedMs && lastSubmittedMs + intervalMs > nowMs) {
+      job.status = 'pending';
+      job.attempts = Math.max(job.attempts - 1, 0);
+      job.next_attempt_at = toIso(lastSubmittedMs + intervalMs);
+      job.updated_at = toIso(nowMs);
+      return false;
+    }
+    Object.assign(job, {
+      status: 'awaiting_receipt',
+      whatsapp_message_id: messageId,
+      submitted_at: toIso(nowMs),
+      updated_at: toIso(nowMs),
+    });
     return true;
   }
 
-  async recordWhatsAppReceipt(jid, messageId, rejection = '') {
+  // Recibo só confirma/recusa um job 'awaiting_receipt' com o ID exato.
+  // Não altera submitted_at: recibo tardio não empurra o próximo envio,
+  // e recibo repetido é ignorado (sem duplicar histórico).
+  async recordWhatsAppReceipt(jid, messageId, rejection = '', nowMs = Date.now()) {
     const status = rejection ? 'dead_letter' : 'delivered';
     const publication = rejection ? 'failed' : 'sent';
     if (this.usePg()) {
       const result = await this.pg.query(
         `WITH changed AS (
-           UPDATE queue_jobs SET status=$3::varchar, updated_at=now(), last_error=$4::text,
-             sent_at=CASE WHEN $3::varchar='delivered' THEN now() ELSE NULL END
+           UPDATE queue_jobs SET status=$3::varchar, updated_at=$6::timestamptz, last_error=$4::text,
+             sent_at=CASE WHEN $3::varchar='delivered' THEN $6::timestamptz ELSE NULL END
            WHERE destination_jid=$1 AND whatsapp_message_id=$2 AND status='awaiting_receipt'
            RETURNING id, offer_id, destination_jid, whatsapp_message_id
          ) INSERT INTO publications_history(job_id,offer_id,destination_jid,whatsapp_msg_id,status,error_message)
            SELECT id,offer_id,destination_jid,whatsapp_message_id,$5,$4::text FROM changed`,
-        [jid, messageId, status, rejection, publication]);
+        [jid, messageId, status, rejection, publication, toIso(nowMs)]);
       return result.rowCount === 1;
     }
     const job = this._memory.queueJobs.find(j => j.destination_jid === jid &&
       j.whatsapp_message_id === messageId && j.status === 'awaiting_receipt');
     if (!job) return false;
-    const now = new Date().toISOString();
+    const now = toIso(nowMs);
     Object.assign(job, { status, last_error: rejection, updated_at: now, sent_at: rejection ? null : now });
     this._memory.publications.push({ id: this._memory.seq.pub++, job_id: job.id, offer_id: job.offer_id,
       destination_jid: jid, whatsapp_msg_id: messageId, status: publication, error_message: rejection, published_at: now });
     return true;
   }
 
-  async markJobSent(jobId, whatsappMsgId = '') {
+  async markJobSent(jobId, whatsappMsgId = '', nowMs = Date.now()) {
     if (this.usePg()) {
       return this.pg.withTransaction(async (client) => {
         const res = await client.query(
-          `UPDATE queue_jobs SET status = 'sent', sent_at = NOW(), updated_at = NOW(), last_error = ''
-           WHERE id = $1 RETURNING *`,
-          [jobId]
+          `UPDATE queue_jobs
+           SET status = 'sent', sent_at = $3::timestamptz, updated_at = $3::timestamptz, last_error = '',
+               submitted_at = COALESCE(submitted_at, $3::timestamptz),
+               whatsapp_message_id = COALESCE(NULLIF($2, ''), whatsapp_message_id)
+           WHERE id = $1 AND status IN ('pending', 'processing', 'failed') RETURNING *`,
+          [jobId, whatsappMsgId || '', toIso(nowMs)]
         );
         const job = res.rows[0];
         if (job) {
@@ -709,11 +975,13 @@ class Repository {
       });
     }
     const job = this._memory.queueJobs.find((j) => j.id === jobId);
-    if (!job) return null;
-    const now = new Date().toISOString();
+    if (!job || !['pending', 'processing', 'failed'].includes(job.status)) return null;
+    const now = toIso(nowMs);
     job.status = 'sent';
     job.sent_at = now;
     job.updated_at = now;
+    job.submitted_at = job.submitted_at || now;
+    if (whatsappMsgId) job.whatsapp_message_id = whatsappMsgId;
     job.last_error = '';
     this._memory.publications.push({
       id: this._memory.seq.pub++,
@@ -728,19 +996,21 @@ class Repository {
     return { ...job };
   }
 
-  async markJobFailed(jobId, { errorMessage, permanent = false, retryDelayMs = 15000 }) {
+  async markJobFailed(jobId, { errorMessage, permanent = false, retryDelayMs = 15000, nowMs = Date.now() }) {
     if (this.usePg()) {
       return this.pg.withTransaction(async (client) => {
         const cur = await client.query('SELECT * FROM queue_jobs WHERE id = $1 FOR UPDATE', [jobId]);
         const job = cur.rows[0];
-        if (!job) return null;
+        // Job já submetido (awaiting_receipt/delivered/sent) nunca volta para
+        // a fila por erro tardio: resultado incerto não é reenviado.
+        if (!job || !['pending', 'processing', 'failed'].includes(job.status)) return null;
         const exhausted = permanent || job.attempts >= job.max_attempts;
         const nextStatus = exhausted ? 'dead_letter' : 'failed';
-        const nextAt = new Date(Date.now() + retryDelayMs).toISOString();
+        const nextAt = toIso(nowMs + retryDelayMs);
         const upd = await client.query(
-          `UPDATE queue_jobs SET status = $2, next_attempt_at = $3, last_error = $4, updated_at = NOW()
+          `UPDATE queue_jobs SET status = $2, next_attempt_at = $3, last_error = $4, updated_at = $5::timestamptz
            WHERE id = $1 RETURNING *`,
-          [jobId, nextStatus, nextAt, String(errorMessage || '').slice(0, 500)]
+          [jobId, nextStatus, nextAt, String(errorMessage || '').slice(0, 500), toIso(nowMs)]
         );
         await client.query(
           `INSERT INTO publications_history (job_id, offer_id, destination_jid, status, error_message)
@@ -751,11 +1021,11 @@ class Repository {
       });
     }
     const job = this._memory.queueJobs.find((j) => j.id === jobId);
-    if (!job) return null;
-    const now = new Date().toISOString();
+    if (!job || !['pending', 'processing', 'failed'].includes(job.status)) return null;
+    const now = toIso(nowMs);
     const exhausted = permanent || job.attempts >= job.max_attempts;
     job.status = exhausted ? 'dead_letter' : 'failed';
-    job.next_attempt_at = new Date(Date.now() + retryDelayMs).toISOString();
+    job.next_attempt_at = toIso(nowMs + retryDelayMs);
     job.last_error = String(errorMessage || '').slice(0, 500);
     job.updated_at = now;
     this._memory.publications.push({
@@ -776,11 +1046,11 @@ class Repository {
       const res = await this.pg.query(
         `SELECT status, COUNT(*)::int AS total FROM queue_jobs GROUP BY status`
       );
-      const counts = { pending: 0, processing: 0, sent: 0, failed: 0, dead_letter: 0 };
+      const counts = { pending: 0, processing: 0, sent: 0, failed: 0, dead_letter: 0, awaiting_receipt: 0, delivered: 0 };
       for (const r of res.rows) counts[r.status] = r.total;
       return counts;
     }
-    const counts = { pending: 0, processing: 0, sent: 0, failed: 0, dead_letter: 0 };
+    const counts = { pending: 0, processing: 0, sent: 0, failed: 0, dead_letter: 0, awaiting_receipt: 0, delivered: 0 };
     for (const j of this._memory.queueJobs) {
       counts[j.status] = (counts[j.status] || 0) + 1;
     }
