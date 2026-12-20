@@ -4,6 +4,10 @@
 // ==============================================================================
 
 function createHealthController({ pgClient, redisClient, whatsapp, repository, config }) {
+  // Cache de 15 min do diagnóstico que toca o banco: health repetido não
+  // acorda o Neon. O /api/ping nunca tocou banco e continua assim.
+  let dbCache = null;
+  let dbCacheAt = 0;
   function ping(_req, res) {
     return res.status(200).json({
       ok: true,
@@ -16,11 +20,21 @@ function createHealthController({ pgClient, redisClient, whatsapp, repository, c
   async function health(_req, res, next) {
     try {
       const mem = process.memoryUsage();
-      const [pgStatus, redisStatus, queueStats] = await Promise.all([
-        pgClient ? pgClient.healthCheck() : Promise.resolve({ ok: false, mode: 'memory_fallback' }),
-        redisClient ? redisClient.healthCheck() : Promise.resolve({ ok: false, mode: 'memory_fallback' }),
-        repository ? repository.getQueueStats() : Promise.resolve({}),
-      ]);
+      let pgStatus;
+      let queueStats;
+      if (dbCache && Date.now() - dbCacheAt < 15 * 60 * 1000) {
+        ({ pgStatus, queueStats } = dbCache);
+      } else {
+        [pgStatus, queueStats] = await Promise.all([
+          pgClient ? pgClient.healthCheck() : Promise.resolve({ ok: false, mode: 'memory_fallback' }),
+          repository ? repository.getQueueStats() : Promise.resolve({}),
+        ]);
+        dbCache = { pgStatus, queueStats };
+        dbCacheAt = Date.now();
+      }
+      const redisStatus = redisClient
+        ? await redisClient.healthCheck()
+        : { ok: false, mode: 'memory_fallback' };
 
       const waStatus = whatsapp ? whatsapp.getStatus() : { status: 'OFFLINE', connected: false };
 

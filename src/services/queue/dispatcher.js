@@ -90,6 +90,7 @@ class MessageDispatcher {
     this._running = false;
     this._loopPromise = null;
     this._globalBusy = false;
+    this._wakeSleep = null;
   }
 
   async init() {
@@ -100,9 +101,14 @@ class MessageDispatcher {
     return recovered;
   }
 
+  // Acorda o loop que dorme até o próximo envio (novo job enfileirado).
+  wake() {
+    if (this._wakeSleep) this._wakeSleep();
+  }
+
   async enqueue({ offerId = null, destinationJid, text, imageUrl = '', imageBase64 = '', idempotencyKey = null, shopId = null, itemId = null, origin = '', scheduledAt = null }) {
     const key = stableIdempotencyKey({ idempotencyKey, shopId, itemId, offerId, destinationJid, text });
-    return this.repository.enqueueJob({
+    const job = await this.repository.enqueueJob({
       idempotencyKey: key,
       offerId,
       destinationJid,
@@ -116,6 +122,8 @@ class MessageDispatcher {
       nextAttemptAt: scheduledAt,
       nowMs: this._now(),
     });
+    this.wake();
+    return job;
   }
 
   // Importação em lote: agenda cada item novo espaçado pelo intervalo global
@@ -157,6 +165,7 @@ class MessageDispatcher {
       `de ${summary.firstScheduledAt || '-'} até ${summary.lastScheduledAt || '-'} ` +
       `(1 a cada ${Math.round(summary.intervalMs / 60000)} min).`
     );
+    this.wake();
     return summary;
   }
 
@@ -302,13 +311,42 @@ class MessageDispatcher {
 
   async processPendingBatch({ skipDelay = false } = {}) {
     if (!this.whatsapp || this.whatsapp.status !== 'CONNECTED') {
-      return { processed: 0, reason: 'whatsapp_disconnected' };
+      // Sem WhatsApp não toca o banco: dorme 60s e confere de novo.
+      return { processed: 0, reason: 'whatsapp_disconnected', sleepMs: 60 * 1000 };
     }
     // Um único job por rodada no serviço inteiro (não um por destino).
     const ready = await this.repository.listReadyJobsByDestination(1, this._now());
-    if (!ready.length) return { processed: 0 };
+    if (!ready.length) {
+      // Nada pronto: dorme até o próximo horário agendado (teto 15 min),
+      // sem consultar o banco de minuto em minuto. O Neon suspende.
+      const nextAt = typeof this.repository.nextQueueAttemptAt === 'function'
+        ? await this.repository.nextQueueAttemptAt()
+        : null;
+      const nextMs = nextAt ? Date.parse(nextAt) : NaN;
+      const untilMs = Number.isFinite(nextMs) ? nextMs - this._now() : 15 * 60 * 1000;
+      const sleepMs = Math.min(Math.max(untilMs, this.checkIntervalMs), 15 * 60 * 1000);
+      return { processed: 0, reason: 'queue_empty_until', nextAttemptAt: nextAt, sleepMs };
+    }
     const res = await this.processSingleJob(ready[0], { skipDelay });
-    return { processed: res.skipped ? 0 : 1, ...res };
+    let sleepMs = this.checkIntervalMs;
+    if (res.nextAttemptAt) {
+      const untilMs = Date.parse(res.nextAttemptAt) - this._now();
+      if (Number.isFinite(untilMs)) {
+        sleepMs = Math.min(Math.max(untilMs, this.checkIntervalMs), 15 * 60 * 1000);
+      }
+    } else if (res.submitted) {
+      // Enviou: próximo só depois da trava global; dorme até lá.
+      sleepMs = Math.max(this.globalSendIntervalMs, this.checkIntervalMs);
+    }
+    return { processed: res.skipped ? 0 : 1, sleepMs, ...res };
+  }
+
+  _sleepInterruptible(ms) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => { this._wakeSleep = null; resolve(); }, ms);
+      if (typeof timer.unref === 'function') timer.unref();
+      this._wakeSleep = () => { clearTimeout(timer); this._wakeSleep = null; resolve(); };
+    });
   }
 
   start() {
@@ -320,18 +358,22 @@ class MessageDispatcher {
 
   async _runLoop() {
     while (this._running) {
+      let sleepMs = this.checkIntervalMs;
       try {
-        await this.processPendingBatch({ skipDelay: false });
+        const res = await this.processPendingBatch({ skipDelay: false });
+        if (Number.isFinite(res?.sleepMs) && res.sleepMs > 0) sleepMs = res.sleepMs;
       } catch (err) {
         logger.error('[FILA] Erro no loop da fila:', err.message);
+        sleepMs = Math.max(this.checkIntervalMs, 30 * 1000);
       }
       if (!this._running) break;
-      await sleep(this.checkIntervalMs);
+      await this._sleepInterruptible(sleepMs);
     }
   }
 
   async stop() {
     this._running = false;
+    this.wake();
     if (this._loopPromise) {
       await Promise.race([this._loopPromise, sleep(3000)]);
       this._loopPromise = null;

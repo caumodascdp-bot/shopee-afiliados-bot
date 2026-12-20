@@ -774,6 +774,23 @@ class Repository {
       .map((j) => ({ ...j }));
   }
 
+  // Próximo horário agendado da fila: o processador dorme até lá em vez de
+  // consultar o banco a cada poucos segundos (Neon precisa suspender).
+  async nextQueueAttemptAt() {
+    if (this.usePg()) {
+      const res = await this.pg.query(
+        `SELECT MIN(next_attempt_at) AS next_at FROM queue_jobs
+         WHERE status IN ('pending', 'failed')`
+      );
+      return res.rows[0]?.next_at || null;
+    }
+    const pending = this._memory.queueJobs
+      .filter((j) => j.status === 'pending' || j.status === 'failed')
+      .map((j) => Date.parse(j.next_attempt_at))
+      .filter(Number.isFinite);
+    return pending.length ? new Date(Math.min(...pending)).toISOString() : null;
+  }
+
   // Trava global de envio: reivindica o job somente se nenhum outro envio foi
   // submetido dentro do intervalo (qualquer origem, qualquer destino) e
   // nenhum outro job está em processamento. Se a trava estiver fechada,

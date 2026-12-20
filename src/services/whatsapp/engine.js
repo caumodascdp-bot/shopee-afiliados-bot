@@ -410,6 +410,9 @@ class WhatsAppEngine extends EventEmitter {
 
   async disconnect() {
     this._clearTimers();
+    // Descarrega a sessão agrupada antes de fechar (gravação agrupada
+    // de 45s para o Neon dormir; desligar não pode perder a sessão).
+    await this.authState?.flushPending?.().catch(() => {});
     if (this.sock) {
       const s = this.sock;
       s.__substituido = true;

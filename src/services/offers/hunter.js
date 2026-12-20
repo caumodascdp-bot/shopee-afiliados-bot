@@ -34,8 +34,17 @@ class OfferHunter {
   }
 
   async getConfig() {
+    // Cache de 60 min: o agendador confere a cada minuto, mas o banco
+    // (Neon) precisa dormir entre envios. Salvar pelo painel atualiza o cache.
+    const now = Date.now();
+    if (this._configCache && now - this._configCacheAt < 60 * 60 * 1000) {
+      return { ...this._configCache };
+    }
     const saved = await this.repository.getSetting('hunter_config', null);
-    return { ...DEFAULT_HUNTER_CONFIG, ...(saved || {}) };
+    const cfg = { ...DEFAULT_HUNTER_CONFIG, ...(saved || {}) };
+    this._configCache = cfg;
+    this._configCacheAt = now;
+    return { ...cfg };
   }
 
   async saveConfig(patch = {}) {
@@ -57,6 +66,8 @@ class OfferHunter {
       lastRunSummary: cur.lastRunSummary,
     };
     await this.repository.setSetting('hunter_config', next);
+    this._configCache = next;
+    this._configCacheAt = Date.now();
     return next;
   }
 

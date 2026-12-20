@@ -15,6 +15,10 @@ function getBaileysAuthHelpers() {
   };
 }
 
+// Pendências agrupadas por sessão: nova instância no mesmo processo
+// descarrega o que a anterior ainda não gravou antes de ler o banco.
+const pendingFlushBySession = new Map();
+
 async function usePostgresAuthState({
   repository,
   cryptoHelper,
@@ -30,6 +34,13 @@ async function usePostgresAuthState({
   }
 
   const { initAuthCreds, BufferJSON, proto } = baileysHelpers || getBaileysAuthHelpers();
+
+  // Gravações agrupadas: o Baileys pede salvar sessão toda hora; juntar
+  // 45s de mudanças numa gravação só deixa o Neon dormir entre envios.
+  // Pareamento novo (primeira vez autenticado) grava na hora.
+  const pendingEntries = new Map();
+  let flushTimer = null;
+  let wasAuthenticated = false;
 
   // Mutex simples para serializar gravações concorrentes de chaves do Baileys
   let writeMutex = Promise.resolve();
@@ -65,6 +76,9 @@ async function usePostgresAuthState({
     }
   }
 
+  const previousFlush = pendingFlushBySession.get(sessionId);
+  if (previousFlush) await previousFlush().catch(() => {});
+
   let creds = await readData('creds', 'main');
   if (!creds) {
     creds = initAuthCreds();
@@ -77,6 +91,30 @@ async function usePostgresAuthState({
         },
       ])
     );
+  }
+
+  wasAuthenticated = Boolean(creds?.me?.id || creds?.registered);
+
+  async function flushPending() {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    if (!pendingEntries.size) return;
+    const batch = [...pendingEntries.values()];
+    pendingEntries.clear();
+    await enqueueWrite(() => repository.saveBaileysAuthEntries(sessionId, batch));
+  }
+
+  function queueEntries(entries, { immediate = false } = {}) {
+    for (const e of entries) pendingEntries.set(`${e.keyType}:${e.keyId}`, e);
+    if (immediate) return flushPending();
+    if (!flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        flushPending().catch((err) =>
+          logger.error('[BAILEYS-AUTH] Falha ao gravar sessão agrupada:', err.message));
+      }, 45 * 1000);
+      if (typeof flushTimer.unref === 'function') flushTimer.unref();
+    }
+    return Promise.resolve();
   }
 
   const state = {
@@ -117,25 +155,30 @@ async function usePostgresAuthState({
           }
         }
         if (batch.length > 0) {
-          await enqueueWrite(() => repository.saveBaileysAuthEntries(sessionId, batch));
+          await queueEntries(batch);
         }
       },
     },
   };
 
   async function saveCreds() {
-    await enqueueWrite(() =>
-      repository.saveBaileysAuthEntries(sessionId, [
-        {
-          keyType: 'creds',
-          keyId: 'main',
-          payloadEncrypted: encodeEntry(state.creds, 'creds', 'main'),
-        },
-      ])
+    const authenticated = Boolean(state.creds?.me?.id || state.creds?.registered);
+    const immediate = authenticated && !wasAuthenticated;
+    if (authenticated) wasAuthenticated = true;
+    await queueEntries(
+      [{
+        keyType: 'creds',
+        keyId: 'main',
+        payloadEncrypted: encodeEntry(state.creds, 'creds', 'main'),
+      }],
+      { immediate }
     );
   }
 
   async function clearState() {
+    if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+    pendingEntries.clear();
+    wasAuthenticated = false;
     await enqueueWrite(() => repository.clearBaileysAuthSession(sessionId));
   }
 
@@ -143,11 +186,14 @@ async function usePostgresAuthState({
     return Boolean(state.creds?.me?.id || state.creds?.registered);
   }
 
+  pendingFlushBySession.set(sessionId, flushPending);
+
   return {
     state,
     saveCreds,
     clearState,
     hasAuthenticatedCreds,
+    flushPending,
   };
 }
 
